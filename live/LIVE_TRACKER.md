@@ -21,3 +21,13 @@ Manual (not bot): gold buy 9-12 Nov -2,085.
 
 ## Running total (bot)
 After 3 weeks live: **+$748 before costs (~+$700 after)**, 8 trades.
+
+## Replay check: what the rules would have done 3-27 Nov (live/replay_nov2026.py, Yahoo 5m prices, before costs)
+| Week | News | Nasdaq | Gold | Total | vs live |
+|---|---|---|---|---|---|
+| 3-7 Nov | +65 | 0 | gold held from 3 Nov | +65 | live +515 came from NFP via old MT5 calendar (TV rules: NFP z=0.06, no trade) |
+| 10-14 Nov | +2 | +414 (9 Nov +1.38R, 11 Nov -1R) | exit 13 Nov signal off: -662 | -246 | Nasdaq matches live; CPI (+134) and Home Sales (-131) missed live |
+| 17-21 Nov | +10 | 0 | flat | +10 | matches (CA CPI) |
+| 24-28 Nov | +151 (GDP) | +1,909 (27 Nov half-day, +1.74R) | flat | +2,060 | missed: no live account |
+| **Total** | **+229** | **+2,323** | **-662** | **+1,890** | ~ +$470/week over 4 weeks |
+Notes: NQ futures and FX spot, not FTMO prices; no spread/commission (news legs ~$3-4 each); 27 Nov was a US half day.
