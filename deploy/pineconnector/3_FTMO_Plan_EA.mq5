@@ -1,5 +1,5 @@
 //+------------------------------------------------------------------+
-//|  FTMO_Plan_EA.mq5  v1.16                                         |
+//|  FTMO_Plan_EA.mq5  v1.17                                         |
 //|  Runs inside MT5 (same account as PineConnector):                |
 //|   A) US/CA economic-news surprise strategy (6 instruments)       |
 //|   B) Nasdaq lunch-RSI 1:3 strategy (replaces the Pine version)   |
@@ -33,10 +33,13 @@
 //        (10% / 60-day volatility) of equity, capped at 3x. Checked once a day; exits when the close drops below.
 //        S&P PRE-HOLIDAY (H): buy US500 at 15:50 NY on the trading day before the last session ahead of a US market
 //        holiday, sell at 15:50 NY (12:50 on half days) on that last session. Size = InpPreHolMult x equity (notional).
+//  v1.17 NASDAQ AFTERNOON (I): M15 bar starting 13:30-15:29 New York closes with RSI(14) > 65 -> buy US100.
+//        Stop 1.5 x ATR(14), target 3 x ATR(14), risk InpAftRiskPct (0.5%). One trade per NY day. NOT closed at the
+//        end of the day: held (overnight/weekend if needed) until stop or target - the edge needs the overnight hold.
 //  DATA: live/demo = MT5 economic calendar; Strategy Tester = news_events.csv (MQL5\Files).
 //+------------------------------------------------------------------+
 #property copyright "ETF-bot research"
-#property version   "1.16"
+#property version   "1.17"
 #property tester_file "news_events.csv"
 #include <Trade\Trade.mqh>
 
@@ -115,6 +118,14 @@ input bool   InpTradePreHol   = true;
 input double InpPreHolMult    = 1.0;      // position notional as a multiple of equity
 input long   InpMagicPreHol   = 26110515;
 
+input group "I) Nasdaq afternoon (v1.17)"
+input bool   InpTradeAft      = true;
+input double InpAftRiskPct    = 0.5;      // % of equity risked per trade (stop hit)
+input double InpAftRsiLevel   = 65.0;
+input double InpAftStopAtr    = 1.5;
+input double InpAftTgtAtr     = 3.0;
+input long   InpMagicAft      = 26110516;
+
 input group "E) Improvements"
 input bool   InpNasImprove    = false;    // Nasdaq: smart exit + weak-trade trail + weekly +2R stop (OFF until shadow results confirm)
 input bool   InpStopAtTarget  = false;    // challenge: stop all trading once equity reaches the target
@@ -142,7 +153,8 @@ string BRAKE_GV = "FTMOPLAN_BRAKE";
 string   GOLD_EVAL_GV = "FTMOPLAN_GOLD_EVAL", GOLD_ARMED_GV = "FTMOPLAN_GOLD_ARMED";
 int    g_hRsiH1 = INVALID_HANDLE, g_hAtrH1 = INVALID_HANDLE;
 datetime g_lastSomBar = 0;
-int g_oilDay = 0, g_preHolDay = 0;
+int g_oilDay = 0, g_preHolDay = 0, g_aftTradedDay = 0;
+datetime g_lastAftBar = 0;
 int NYSE_HOL[] = {20260101,20260119,20260216,20260403,20260525,20260619,20260703,20260907,20261126,20261225,20270101,20270118,20270215,20270326,20270531,20270618,20270705,20270906,20271125,20271224,20280117,20280221,20280414,20280529,20280619,20280704,20280904,20281123,20281225,20290101,20290115,20290219,20290330,20290528,20290619,20290704,20290903,20291122,20291225,20300101,20300121,20300218,20300419,20300527,20300619,20300704,20300902,20301128,20301225};
 string NAS_WK_GV = "FTMOPLAN_NAS_WEEK", NAS_WR_GV = "FTMOPLAN_NAS_WEEKR";
 
@@ -256,6 +268,13 @@ int OnInit()
       if(InpSkipGoldIfNetting) { g_skip[5] = true; Print("Gold news trades disabled so they can't merge with the gold strategy."); }
      }
    if(InpTradeNasdaq)
+     {
+      if(!SymbolSelect(InpUS100, true)) { PrintFormat("ERROR: %s not found", InpUS100); return INIT_FAILED; }
+      g_hRsi = iRSI(InpUS100, PERIOD_M15, 14, PRICE_CLOSE);
+      g_hAtr = iATR(InpUS100, PERIOD_M15, 14);
+      if(g_hRsi == INVALID_HANDLE || g_hAtr == INVALID_HANDLE) { Print("ERROR: indicator handles"); return INIT_FAILED; }
+     }
+   if(InpTradeAft && !InpTradeNasdaq)
      {
       if(!SymbolSelect(InpUS100, true)) { PrintFormat("ERROR: %s not found", InpUS100); return INIT_FAILED; }
       g_hRsi = iRSI(InpUS100, PERIOD_M15, 14, PRICE_CLOSE);
@@ -384,6 +403,7 @@ void Step()
    if(InpTradeSom) SomStep();
    if(InpTradeOil) OilStep();
    if(InpTradePreHol) PreHolStep();
+   if(InpTradeAft) AftStep();
   }
 
 //+------------------------------------------------------------------+
@@ -425,7 +445,7 @@ void CloseAll()
       ulong t = PositionGetTicket(i);
       if(t == 0) continue;
       long mg = PositionGetInteger(POSITION_MAGIC);
-      if(!InpGuardAll && mg != InpMagicNews && mg != InpMagicNas && mg != InpMagicGold && mg != InpMagicSom && mg != InpMagicOil && mg != InpMagicPreHol) continue;
+      if(!InpGuardAll && mg != InpMagicNews && mg != InpMagicNas && mg != InpMagicGold && mg != InpMagicSom && mg != InpMagicOil && mg != InpMagicPreHol && mg != InpMagicAft) continue;
       trade.PositionClose(t);
      }
    ArrayResize(g_pos, 0);
@@ -1441,6 +1461,41 @@ void PreHolStep()
    else PrintFormat("PREHOL order failed: %d", trade.ResultRetcode());
   }
 
+//  I) Nasdaq afternoon (v1.17)
+void AftStep()
+  {
+   datetime bar0 = iTime(InpUS100, PERIOD_M15, 0);
+   if(bar0 == 0 || bar0 == g_lastAftBar) return;          // act once, right after a 15m bar closes
+   g_lastAftBar = bar0;
+   datetime sigBar = iTime(InpUS100, PERIOD_M15, 1);
+   int m = NYMinutes(sigBar);
+   if(m < 13 * 60 + 30 || m >= 15 * 60 + 30) return;
+   int dayKey = NYDayKey(sigBar);
+   if(dayKey == g_aftTradedDay || HasMagicPosition(InpMagicAft)) return;
+   double rsi[1], atr[1];
+   if(CopyBuffer(g_hRsi, 0, 1, 1, rsi) != 1 || CopyBuffer(g_hAtr, 0, 1, 1, atr) != 1) return;
+   if(rsi[0] <= InpAftRsiLevel || atr[0] <= 0) return;
+   double ask = SymbolInfoDouble(InpUS100, SYMBOL_ASK);
+   double tv = SymbolInfoDouble(InpUS100, SYMBOL_TRADE_TICK_VALUE);
+   double ts = SymbolInfoDouble(InpUS100, SYMBOL_TRADE_TICK_SIZE);
+   if(ask <= 0 || tv <= 0 || ts <= 0) return;
+   double stopDist = InpAftStopAtr * atr[0], tgtDist = InpAftTgtAtr * atr[0];
+   double riskMoney = AccountInfoDouble(ACCOUNT_EQUITY) * InpAftRiskPct / 100.0 * SizeMult();
+   double lots = NormLots(InpUS100, riskMoney / ((stopDist / ts) * tv));
+   if(lots <= 0) { Print("NASAFT skip: size too small"); return; }
+   int digits = (int)SymbolInfoInteger(InpUS100, SYMBOL_DIGITS);
+   double sl = NormalizeDouble(ask - stopDist, digits), tp = NormalizeDouble(ask + tgtDist, digits);
+   trade.SetExpertMagicNumber(InpMagicAft);
+   if(trade.Buy(lots, InpUS100, 0, sl, tp, "NASAFT"))
+     {
+      g_aftTradedDay = dayKey;
+      LogLine(StringFormat("open,NASAFT,%s,1,%.2f,%s,%s,%d,rsi %.1f atr %.2f", InpUS100, lots, DoubleToString(ask, digits),
+                           DoubleToString(trade.ResultPrice(), digits), (int)SymbolInfoInteger(InpUS100, SYMBOL_SPREAD), rsi[0], atr[0]));
+      Notify(StringFormat("NASDAQ AFTERNOON BUY %.2f lots, SL %s TP %s (held until SL/TP)", lots, DoubleToString(sl, digits), DoubleToString(tp, digits)));
+     }
+   else PrintFormat("NASAFT order failed: %d", trade.ResultRetcode());
+  }
+
 //+------------------------------------------------------------------+
 //  log every closing deal of this EA's strategies
 void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest &req, const MqlTradeResult &res)
@@ -1448,7 +1503,7 @@ void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest 
    if(trans.type != TRADE_TRANSACTION_DEAL_ADD) return;
    if(!HistoryDealSelect(trans.deal)) return;
    long mg = HistoryDealGetInteger(trans.deal, DEAL_MAGIC);
-   if(mg != InpMagicNews && mg != InpMagicNas && mg != InpMagicGold && mg != InpMagicSom && mg != InpMagicOil && mg != InpMagicPreHol) return;
+   if(mg != InpMagicNews && mg != InpMagicNas && mg != InpMagicGold && mg != InpMagicSom && mg != InpMagicOil && mg != InpMagicPreHol && mg != InpMagicAft) return;
    if(HistoryDealGetInteger(trans.deal, DEAL_ENTRY) != DEAL_ENTRY_OUT) return;
    if(mg == InpMagicGold && HistoryDealGetInteger(trans.deal, DEAL_REASON) == DEAL_REASON_SL)
      {
@@ -1459,7 +1514,7 @@ void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest 
    double pnl = HistoryDealGetDouble(trans.deal, DEAL_PROFIT) + HistoryDealGetDouble(trans.deal, DEAL_SWAP) +
                 HistoryDealGetDouble(trans.deal, DEAL_COMMISSION);
    int digits = (int)SymbolInfoInteger(sym, SYMBOL_DIGITS);
-   LogLine(StringFormat("close,%s,%s,,%.2f,,%s,,pnl %.2f", mg == InpMagicNas ? "NASDAQ" : (mg == InpMagicGold ? "GOLD" : (mg == InpMagicSom ? "SOM" : (mg == InpMagicOil ? "OIL" : (mg == InpMagicPreHol ? "PREHOL" : "NEWS")))), sym,
+   LogLine(StringFormat("close,%s,%s,,%.2f,,%s,,pnl %.2f", mg == InpMagicNas ? "NASDAQ" : (mg == InpMagicGold ? "GOLD" : (mg == InpMagicSom ? "SOM" : (mg == InpMagicOil ? "OIL" : (mg == InpMagicPreHol ? "PREHOL" : (mg == InpMagicAft ? "NASAFT" : "NEWS"))))), sym,
                         HistoryDealGetDouble(trans.deal, DEAL_VOLUME),
                         DoubleToString(HistoryDealGetDouble(trans.deal, DEAL_PRICE), digits), pnl));
    if((InpShadow || InpNasImprove) && mg == InpMagicNas) ShadowClose(pnl, HistoryDealGetDouble(trans.deal, DEAL_PRICE));
