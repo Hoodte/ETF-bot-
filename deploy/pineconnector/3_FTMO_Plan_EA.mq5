@@ -1,5 +1,5 @@
 //+------------------------------------------------------------------+
-//|  FTMO_Plan_EA.mq5  v1.17                                         |
+//|  FTMO_Plan_EA.mq5  v1.18                                         |
 //|  Runs inside MT5 (same account as PineConnector):                |
 //|   A) US/CA economic-news surprise strategy (6 instruments)       |
 //|   B) Nasdaq lunch-RSI 1:3 strategy (replaces the Pine version)   |
@@ -36,10 +36,13 @@
 //  v1.17 NASDAQ AFTERNOON (I): M15 bar starting 13:30-15:29 New York closes with RSI(14) > 65 -> buy US100.
 //        Stop 1.5 x ATR(14), target 3 x ATR(14), risk InpAftRiskPct (0.5%). One trade per NY day. NOT closed at the
 //        end of the day: held (overnight/weekend if needed) until stop or target - the edge needs the overnight hold.
+//  v1.18 JAPAN DIP-BUY (J): daily closes taken at the Tokyo cash close (15:00 JST = H1 bar 05:00 UTC). If the last
+//        close is above its 100-day average and RSI(3) < 15 -> buy JP225 at the next Tokyo open (~09:00 JST), size
+//        InpJpMult x equity notional. Exit at the next Tokyo open after a close above the 5-day average, or after 10 sessions.
 //  DATA: live/demo = MT5 economic calendar; Strategy Tester = news_events.csv (MQL5\Files).
 //+------------------------------------------------------------------+
 #property copyright "ETF-bot research"
-#property version   "1.17"
+#property version   "1.18"
 #property tester_file "news_events.csv"
 #include <Trade\Trade.mqh>
 
@@ -53,6 +56,7 @@ input string InpXAUUSD = "XAUUSD";        // leave blank to stop news trades on 
 input string InpUS100  = "US100.cash";
 input string InpUKOIL  = "UKOIL.cash";
 input string InpUS500  = "US500.cash";
+input string InpJP225  = "JP225.cash";
 
 input group "A) News strategy"
 input bool   InpTradeNews     = true;
@@ -126,6 +130,15 @@ input double InpAftStopAtr    = 1.5;
 input double InpAftTgtAtr     = 3.0;
 input long   InpMagicAft      = 26110516;
 
+input group "J) Japan 225 dip-buy (v1.18)"
+input bool   InpTradeJp       = true;
+input double InpJpMult        = 1.0;      // position notional as a multiple of equity
+input int    InpJpSma         = 100;
+input int    InpJpRsiLen      = 3;
+input double InpJpRsiBelow    = 15.0;
+input int    InpJpMaxSessions = 10;
+input long   InpMagicJp       = 26110517;
+
 input group "E) Improvements"
 input bool   InpNasImprove    = false;    // Nasdaq: smart exit + weak-trade trail + weekly +2R stop (OFF until shadow results confirm)
 input bool   InpStopAtTarget  = false;    // challenge: stop all trading once equity reaches the target
@@ -155,6 +168,7 @@ int    g_hRsiH1 = INVALID_HANDLE, g_hAtrH1 = INVALID_HANDLE;
 datetime g_lastSomBar = 0;
 int g_oilDay = 0, g_preHolDay = 0, g_aftTradedDay = 0;
 datetime g_lastAftBar = 0;
+int g_jpDay = 0;
 int NYSE_HOL[] = {20260101,20260119,20260216,20260403,20260525,20260619,20260703,20260907,20261126,20261225,20270101,20270118,20270215,20270326,20270531,20270618,20270705,20270906,20271125,20271224,20280117,20280221,20280414,20280529,20280619,20280704,20280904,20281123,20281225,20290101,20290115,20290219,20290330,20290528,20290619,20290704,20290903,20291122,20291225,20300101,20300121,20300218,20300419,20300527,20300619,20300704,20300902,20301128,20301225};
 string NAS_WK_GV = "FTMOPLAN_NAS_WEEK", NAS_WR_GV = "FTMOPLAN_NAS_WEEKR";
 
@@ -289,6 +303,7 @@ int OnInit()
       if(g_hRsiH1 == INVALID_HANDLE || g_hAtrH1 == INVALID_HANDLE) { Print("ERROR: H1 indicator handles"); return INIT_FAILED; }
      }
    if(InpTradeOil && !SymbolSelect(InpUKOIL, true)) { PrintFormat("ERROR: %s not found (set InpUKOIL or turn InpTradeOil off)", InpUKOIL); return INIT_FAILED; }
+   if(InpTradeJp && !SymbolSelect(InpJP225, true)) { PrintFormat("ERROR: %s not found (set InpJP225 or turn InpTradeJp off)", InpJP225); return INIT_FAILED; }
    if(InpTradePreHol && !SymbolSelect(InpUS500, true)) { PrintFormat("ERROR: %s not found (set InpUS500 or turn InpTradePreHol off)", InpUS500); return INIT_FAILED; }
    if(InpTradeGold && !SymbolSelect(InpXAUUSD, true)) { PrintFormat("ERROR: %s not found", InpXAUUSD); return INIT_FAILED; }
    string acct = IntegerToString(AccountInfoInteger(ACCOUNT_LOGIN));
@@ -404,6 +419,7 @@ void Step()
    if(InpTradeOil) OilStep();
    if(InpTradePreHol) PreHolStep();
    if(InpTradeAft) AftStep();
+   if(InpTradeJp) JpStep();
   }
 
 //+------------------------------------------------------------------+
@@ -445,7 +461,7 @@ void CloseAll()
       ulong t = PositionGetTicket(i);
       if(t == 0) continue;
       long mg = PositionGetInteger(POSITION_MAGIC);
-      if(!InpGuardAll && mg != InpMagicNews && mg != InpMagicNas && mg != InpMagicGold && mg != InpMagicSom && mg != InpMagicOil && mg != InpMagicPreHol && mg != InpMagicAft) continue;
+      if(!InpGuardAll && mg != InpMagicNews && mg != InpMagicNas && mg != InpMagicGold && mg != InpMagicSom && mg != InpMagicOil && mg != InpMagicPreHol && mg != InpMagicAft && mg != InpMagicJp) continue;
       trade.PositionClose(t);
      }
    ArrayResize(g_pos, 0);
@@ -1496,6 +1512,80 @@ void AftStep()
    else PrintFormat("NASAFT order failed: %d", trade.ResultRetcode());
   }
 
+//  J) Japan 225 dip-buy (v1.18)
+// Tokyo cash closes (oldest..newest) = close of each H1 bar that starts 05:00 UTC; also returns their UTC times
+int TokyoCloses(double &cl[], datetime &tm[])
+  {
+   MqlRates h[];
+   ArraySetAsSeries(h, false);
+   int n = CopyRates(InpJP225, PERIOD_H1, 0, 24 * 220, h);
+   if(n <= 0) return 0;
+   ArrayResize(cl, 0); ArrayResize(tm, 0);
+   datetime now = ServerToUTC(TimeCurrent());
+   for(int i = 0; i < n; i++)
+     {
+      datetime u = ServerToUTC(h[i].time);
+      MqlDateTime d; TimeToStruct(u, d);
+      if(d.hour != 5 || u + 3600 > now) continue;       // only completed 05:00-06:00 UTC bars
+      int k = ArraySize(cl); ArrayResize(cl, k + 1); ArrayResize(tm, k + 1);
+      cl[k] = h[i].close; tm[k] = u;
+     }
+   return ArraySize(cl);
+  }
+double WilderRsi(const double &c[], int len, int last)
+  {
+   double up = 0, dn = 0;
+   int start = MathMax(1, last - 150);
+   for(int i = start; i <= last; i++)
+     {
+      double ch = c[i] - c[i - 1];
+      double u = ch > 0 ? ch : 0, d = ch < 0 ? -ch : 0;
+      if(i == start) { up = u; dn = d; }
+      else { up = (up * (len - 1) + u) / len; dn = (dn * (len - 1) + d) / len; }
+     }
+   if(dn == 0) return 100;
+   return 100 - 100 / (1 + up / dn);
+  }
+void JpStep()
+  {
+   // act once per day, in the first hour after the Tokyo open (00:00-01:00 UTC)
+   datetime now = ServerToUTC(TimeCurrent());
+   MqlDateTime d; TimeToStruct(now, d);
+   if(d.hour != 0) return;
+   int key = d.year * 10000 + d.mon * 100 + d.day;
+   if(key == g_jpDay) return;
+   double cl[]; datetime tm[];
+   int n = TokyoCloses(cl, tm);
+   if(n < InpJpSma + 2) return;
+   g_jpDay = key;
+   int L = n - 1;
+   double sma = 0; for(int i = L - InpJpSma + 1; i <= L; i++) sma += cl[i]; sma /= InpJpSma;
+   double sma5 = 0; for(int i = L - 4; i <= L; i++) sma5 += cl[i]; sma5 /= 5;
+   double rsi = WilderRsi(cl, InpJpRsiLen, L);
+   if(HasMagicPosition(InpMagicJp))
+     {
+      datetime opened = 0;
+      for(int i = PositionsTotal() - 1; i >= 0; i--)
+        { ulong t = PositionGetTicket(i); if(t != 0 && PositionGetInteger(POSITION_MAGIC) == InpMagicJp) opened = ServerToUTC((datetime)PositionGetInteger(POSITION_TIME)); }
+      int sessions = 0; for(int i = 0; i <= L; i++) if(tm[i] > opened) sessions++;
+      if(cl[L] > sma5 || sessions >= InpJpMaxSessions)
+         CloseMagic(InpMagicJp, StringFormat("JAPAN DIP closed (close %.0f vs 5-day avg %.0f, %d sessions)", cl[L], sma5, sessions));
+      return;
+     }
+   if(cl[L] > sma && rsi < InpJpRsiBelow)
+     {
+      double lots = LotsForNotional(InpJP225, InpJpMult * SizeMult());
+      if(lots <= 0) { Print("JPDIP skip: size too small"); return; }
+      trade.SetExpertMagicNumber(InpMagicJp);
+      if(trade.Buy(lots, InpJP225, 0, 0, 0, "JPDIP"))
+        {
+         LogLine(StringFormat("open,JPDIP,%s,1,%.2f,,%.1f,,rsi %.1f sma %.0f", InpJP225, lots, trade.ResultPrice(), rsi, sma));
+         Notify(StringFormat("JAPAN 225 DIP BUY %.2f lots (RSI3 %.1f, above 100-day avg)", lots, rsi));
+        }
+      else PrintFormat("JPDIP order failed: %d", trade.ResultRetcode());
+     }
+  }
+
 //+------------------------------------------------------------------+
 //  log every closing deal of this EA's strategies
 void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest &req, const MqlTradeResult &res)
@@ -1503,7 +1593,7 @@ void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest 
    if(trans.type != TRADE_TRANSACTION_DEAL_ADD) return;
    if(!HistoryDealSelect(trans.deal)) return;
    long mg = HistoryDealGetInteger(trans.deal, DEAL_MAGIC);
-   if(mg != InpMagicNews && mg != InpMagicNas && mg != InpMagicGold && mg != InpMagicSom && mg != InpMagicOil && mg != InpMagicPreHol && mg != InpMagicAft) return;
+   if(mg != InpMagicNews && mg != InpMagicNas && mg != InpMagicGold && mg != InpMagicSom && mg != InpMagicOil && mg != InpMagicPreHol && mg != InpMagicAft && mg != InpMagicJp) return;
    if(HistoryDealGetInteger(trans.deal, DEAL_ENTRY) != DEAL_ENTRY_OUT) return;
    if(mg == InpMagicGold && HistoryDealGetInteger(trans.deal, DEAL_REASON) == DEAL_REASON_SL)
      {
@@ -1514,7 +1604,7 @@ void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest 
    double pnl = HistoryDealGetDouble(trans.deal, DEAL_PROFIT) + HistoryDealGetDouble(trans.deal, DEAL_SWAP) +
                 HistoryDealGetDouble(trans.deal, DEAL_COMMISSION);
    int digits = (int)SymbolInfoInteger(sym, SYMBOL_DIGITS);
-   LogLine(StringFormat("close,%s,%s,,%.2f,,%s,,pnl %.2f", mg == InpMagicNas ? "NASDAQ" : (mg == InpMagicGold ? "GOLD" : (mg == InpMagicSom ? "SOM" : (mg == InpMagicOil ? "OIL" : (mg == InpMagicPreHol ? "PREHOL" : (mg == InpMagicAft ? "NASAFT" : "NEWS"))))), sym,
+   LogLine(StringFormat("close,%s,%s,,%.2f,,%s,,pnl %.2f", mg == InpMagicNas ? "NASDAQ" : (mg == InpMagicGold ? "GOLD" : (mg == InpMagicSom ? "SOM" : (mg == InpMagicOil ? "OIL" : (mg == InpMagicPreHol ? "PREHOL" : (mg == InpMagicAft ? "NASAFT" : (mg == InpMagicJp ? "JPDIP" : "NEWS")))))), sym,
                         HistoryDealGetDouble(trans.deal, DEAL_VOLUME),
                         DoubleToString(HistoryDealGetDouble(trans.deal, DEAL_PRICE), digits), pnl));
    if((InpShadow || InpNasImprove) && mg == InpMagicNas) ShadowClose(pnl, HistoryDealGetDouble(trans.deal, DEAL_PRICE));
