@@ -1,5 +1,5 @@
 //+------------------------------------------------------------------+
-//|  FTMO_Plan_EA.mq5  v1.20                                         |
+//|  FTMO_Plan_EA.mq5  v1.21                                         |
 //|  Runs inside MT5 (same account as PineConnector):                |
 //|   A) US/CA economic-news surprise strategy (6 instruments)       |
 //|   B) Nasdaq lunch-RSI 1:3 strategy (replaces the Pine version)   |
@@ -49,10 +49,13 @@
 //        BITCOIN DIP-BUY (M): last daily close above its 50-day average and RSI(2) < 10 -> buy BTCUSD at the new
 //        daily bar, InpBtcMult x equity notional; exit at the next daily open after a close above the 5-day average or
 //        after 10 days.
+//  v1.21 GOLD TURN-OF-MONTH (N): at the start of the daily bar of the last weekday of each month, buy XAUUSD
+//        (InpGoldTomMult x equity notional) and hold through the first 5 weekdays of the new month; close at the start
+//        of the 6th weekday's daily bar.
 //  DATA: live/demo = MT5 economic calendar; Strategy Tester = news_events.csv (MQL5\Files).
 //+------------------------------------------------------------------+
 #property copyright "ETF-bot research"
-#property version   "1.20"
+#property version   "1.21"
 #property tester_file "news_events.csv"
 #include <Trade\Trade.mqh>
 
@@ -173,6 +176,12 @@ input bool   InpTradeBtc      = true;
 input double InpBtcMult       = 0.25;     // notional as a multiple of equity
 input long   InpMagicBtc      = 26110521;
 
+input group "N) Gold turn-of-month (v1.21)"
+input bool   InpTradeGoldTom  = true;
+input double InpGoldTomMult   = 0.5;      // notional as a multiple of equity
+input int    InpGoldTomDays   = 5;        // weekdays held into the new month
+input long   InpMagicGoldTom  = 26110522;
+
 input group "E) Improvements"
 input bool   InpNasImprove    = false;    // Nasdaq: smart exit + weak-trade trail + weekly +2R stop (OFF until shadow results confirm)
 input bool   InpStopAtTarget  = false;    // challenge: stop all trading once equity reaches the target
@@ -205,7 +214,7 @@ datetime g_lastAftBar = 0;
 int g_jpDay = 0, g_techDay = 0, g_gerDay = 0, g_xauDipDay = 0;
 bool g_techOk = true, g_vixHigh = false;
 datetime g_vixChecked = 0;
-int g_btcDay = 0;
+int g_btcDay = 0, g_gtomDay = 0;
 string g_techSyms[];
 int NYSE_HOL[] = {20260101,20260119,20260216,20260403,20260525,20260619,20260703,20260907,20261126,20261225,20270101,20270118,20270215,20270326,20270531,20270618,20270705,20270906,20271125,20271224,20280117,20280221,20280414,20280529,20280619,20280704,20280904,20281123,20281225,20290101,20290115,20290219,20290330,20290528,20290619,20290704,20290903,20291122,20291225,20300101,20300121,20300218,20300419,20300527,20300619,20300704,20300902,20301128,20301225};
 string NAS_WK_GV = "FTMOPLAN_NAS_WEEK", NAS_WR_GV = "FTMOPLAN_NAS_WEEKR";
@@ -476,6 +485,7 @@ void Step()
    if(InpTradeDipGer) GerDipStep();
    if(InpTradeDipGold) GoldDipStep();
    if(InpTradeBtc) BtcDipStep();
+   if(InpTradeGoldTom) GoldTomStep();
   }
 
 //+------------------------------------------------------------------+
@@ -517,7 +527,7 @@ void CloseAll()
       ulong t = PositionGetTicket(i);
       if(t == 0) continue;
       long mg = PositionGetInteger(POSITION_MAGIC);
-      if(!InpGuardAll && mg != InpMagicNews && mg != InpMagicNas && mg != InpMagicGold && mg != InpMagicSom && mg != InpMagicOil && mg != InpMagicPreHol && mg != InpMagicAft && mg != InpMagicJp && mg != InpMagicTech && mg != InpMagicDipGer && mg != InpMagicDipGold && mg != InpMagicBtc) continue;
+      if(!InpGuardAll && mg != InpMagicNews && mg != InpMagicNas && mg != InpMagicGold && mg != InpMagicSom && mg != InpMagicOil && mg != InpMagicPreHol && mg != InpMagicAft && mg != InpMagicJp && mg != InpMagicTech && mg != InpMagicDipGer && mg != InpMagicDipGold && mg != InpMagicBtc && mg != InpMagicGoldTom) continue;
       trade.PositionClose(t);
      }
    ArrayResize(g_pos, 0);
@@ -1795,6 +1805,58 @@ void BtcDipStep()
    DipDecide(InpBTC, InpMagicBtc, InpBtcMult, cl, tm, "BTC", 50, 10);
   }
 
+//  N) Gold turn-of-month (v1.21) - works on the server-date of the current daily bar
+bool IsWeekday(datetime t) { MqlDateTime d; TimeToStruct(t, d); return d.day_of_week >= 1 && d.day_of_week <= 5; }
+bool IsLastWeekdayOfMonth(datetime t)
+  {
+   MqlDateTime d; TimeToStruct(t, d);
+   if(!IsWeekday(t)) return false;
+   for(datetime x = t + 86400; ; x += 86400)
+     {
+      MqlDateTime e; TimeToStruct(x, e);
+      if(e.mon != d.mon) return true;
+      if(IsWeekday(x)) return false;
+     }
+   return false;
+  }
+int WeekdayOfMonth(datetime t)   // 1 = first weekday of the month
+  {
+   MqlDateTime d; TimeToStruct(t, d);
+   int k = 0;
+   for(int day = 1; day <= d.day; day++)
+     {
+      MqlDateTime e = d; e.day = day; e.hour = 12; e.min = 0; e.sec = 0;
+      if(IsWeekday(StructToTime(e))) k++;
+     }
+   return k;
+  }
+void GoldTomStep()
+  {
+   if(StringLen(InpXAUUSD) == 0) return;
+   datetime bar = iTime(InpXAUUSD, PERIOD_D1, 0);
+   if(bar == 0) return;
+   int key = (int)(bar / 86400);
+   if(key == g_gtomDay) return;
+   g_gtomDay = key;
+   datetime day = bar + 12 * 3600;                       // midday of the bar's server date
+   bool have = HasMagicPosition(InpMagicGoldTom);
+   int wd = WeekdayOfMonth(day);
+   if(have && !IsLastWeekdayOfMonth(day) && wd > InpGoldTomDays)
+     { CloseMagic(InpMagicGoldTom, "GOLD TURN-OF-MONTH closed"); return; }
+   if(!have && IsLastWeekdayOfMonth(day))
+     {
+      double lots = LotsForNotional(InpXAUUSD, InpGoldTomMult * SizeMult());
+      if(lots <= 0) { Print("XAUTOM skip: size too small"); return; }
+      trade.SetExpertMagicNumber(InpMagicGoldTom);
+      if(trade.Buy(lots, InpXAUUSD, 0, 0, 0, "XAUTOM"))
+        {
+         LogLine(StringFormat("open,XAUTOM,%s,1,%.2f,,%.2f,,,", InpXAUUSD, lots, trade.ResultPrice()));
+         Notify(StringFormat("GOLD TURN-OF-MONTH BUY %.2f lots - held through the first %d weekdays", lots, InpGoldTomDays));
+        }
+      else PrintFormat("XAUTOM order failed: %d", trade.ResultRetcode());
+     }
+  }
+
 //+------------------------------------------------------------------+
 //  log every closing deal of this EA's strategies
 void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest &req, const MqlTradeResult &res)
@@ -1802,7 +1864,7 @@ void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest 
    if(trans.type != TRADE_TRANSACTION_DEAL_ADD) return;
    if(!HistoryDealSelect(trans.deal)) return;
    long mg = HistoryDealGetInteger(trans.deal, DEAL_MAGIC);
-   if(mg != InpMagicNews && mg != InpMagicNas && mg != InpMagicGold && mg != InpMagicSom && mg != InpMagicOil && mg != InpMagicPreHol && mg != InpMagicAft && mg != InpMagicJp && mg != InpMagicTech && mg != InpMagicDipGer && mg != InpMagicDipGold && mg != InpMagicBtc) return;
+   if(mg != InpMagicNews && mg != InpMagicNas && mg != InpMagicGold && mg != InpMagicSom && mg != InpMagicOil && mg != InpMagicPreHol && mg != InpMagicAft && mg != InpMagicJp && mg != InpMagicTech && mg != InpMagicDipGer && mg != InpMagicDipGold && mg != InpMagicBtc && mg != InpMagicGoldTom) return;
    if(HistoryDealGetInteger(trans.deal, DEAL_ENTRY) != DEAL_ENTRY_OUT) return;
    if(mg == InpMagicGold && HistoryDealGetInteger(trans.deal, DEAL_REASON) == DEAL_REASON_SL)
      {
@@ -1813,7 +1875,7 @@ void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest 
    double pnl = HistoryDealGetDouble(trans.deal, DEAL_PROFIT) + HistoryDealGetDouble(trans.deal, DEAL_SWAP) +
                 HistoryDealGetDouble(trans.deal, DEAL_COMMISSION);
    int digits = (int)SymbolInfoInteger(sym, SYMBOL_DIGITS);
-   LogLine(StringFormat("close,%s,%s,,%.2f,,%s,,pnl %.2f", mg == InpMagicNas ? "NASDAQ" : (mg == InpMagicGold ? "GOLD" : (mg == InpMagicSom ? "SOM" : (mg == InpMagicOil ? "OIL" : (mg == InpMagicPreHol ? "PREHOL" : (mg == InpMagicAft ? "NASAFT" : (mg == InpMagicJp ? "JPDIP" : (mg == InpMagicTech ? "TECH" : (mg == InpMagicDipGer ? "GERDIP" : (mg == InpMagicDipGold ? "XAUDIP" : (mg == InpMagicBtc ? "BTCDIP" : "NEWS")))))))))), sym,
+   LogLine(StringFormat("close,%s,%s,,%.2f,,%s,,pnl %.2f", mg == InpMagicNas ? "NASDAQ" : (mg == InpMagicGold ? "GOLD" : (mg == InpMagicSom ? "SOM" : (mg == InpMagicOil ? "OIL" : (mg == InpMagicPreHol ? "PREHOL" : (mg == InpMagicAft ? "NASAFT" : (mg == InpMagicJp ? "JPDIP" : (mg == InpMagicTech ? "TECH" : (mg == InpMagicDipGer ? "GERDIP" : (mg == InpMagicDipGold ? "XAUDIP" : (mg == InpMagicBtc ? "BTCDIP" : (mg == InpMagicGoldTom ? "XAUTOM" : "NEWS"))))))))))), sym,
                         HistoryDealGetDouble(trans.deal, DEAL_VOLUME),
                         DoubleToString(HistoryDealGetDouble(trans.deal, DEAL_PRICE), digits), pnl));
    if((InpShadow || InpNasImprove) && mg == InpMagicNas) ShadowClose(pnl, HistoryDealGetDouble(trans.deal, DEAL_PRICE));
