@@ -1,5 +1,5 @@
 //+------------------------------------------------------------------+
-//|  FTMO_Plan_EA.mq5  v1.15                                         |
+//|  FTMO_Plan_EA.mq5  v1.16                                         |
 //|  Runs inside MT5 (same account as PineConnector):                |
 //|   A) US/CA economic-news surprise strategy (6 instruments)       |
 //|   B) Nasdaq lunch-RSI 1:3 strategy (replaces the Pine version)   |
@@ -29,10 +29,14 @@
 //        of each month, an H1 bar that closes with RSI(14) > 65 -> buy US100 at market. Stop 2 x ATR(14),
 //        target 4 x ATR(14) of that H1 bar, risk InpSomRiskPct (0.5%). One position at a time; it may be held past
 //        the 5-day window until stop or target. Half-size rule now starts at -4% (was -5%).
+//  v1.16 BRENT TREND (G): long UKOIL while its daily close is above the 100-day average; size = InpOilMult x
+//        (10% / 60-day volatility) of equity, capped at 3x. Checked once a day; exits when the close drops below.
+//        S&P PRE-HOLIDAY (H): buy US500 at 15:50 NY on the trading day before the last session ahead of a US market
+//        holiday, sell at 15:50 NY (12:50 on half days) on that last session. Size = InpPreHolMult x equity (notional).
 //  DATA: live/demo = MT5 economic calendar; Strategy Tester = news_events.csv (MQL5\Files).
 //+------------------------------------------------------------------+
 #property copyright "ETF-bot research"
-#property version   "1.15"
+#property version   "1.16"
 #property tester_file "news_events.csv"
 #include <Trade\Trade.mqh>
 
@@ -44,6 +48,8 @@ input string InpUSDJPY = "USDJPY";
 input string InpUSDCAD = "USDCAD";
 input string InpXAUUSD = "XAUUSD";        // leave blank to stop news trades on gold
 input string InpUS100  = "US100.cash";
+input string InpUKOIL  = "UKOIL.cash";
+input string InpUS500  = "US500.cash";
 
 input group "A) News strategy"
 input bool   InpTradeNews     = true;
@@ -98,6 +104,17 @@ input double InpSomStopAtr    = 2.0;
 input double InpSomTgtAtr     = 4.0;
 input long   InpMagicSom      = 26110513;
 
+input group "G) Brent trend (v1.16)"
+input bool   InpTradeOil      = true;
+input double InpOilMult       = 0.3;      // plan size multiplier on a 10%-volatility position
+input int    InpOilSma        = 100;
+input long   InpMagicOil      = 26110514;
+
+input group "H) S&P pre-holiday (v1.16)"
+input bool   InpTradePreHol   = true;
+input double InpPreHolMult    = 1.0;      // position notional as a multiple of equity
+input long   InpMagicPreHol   = 26110515;
+
 input group "E) Improvements"
 input bool   InpNasImprove    = false;    // Nasdaq: smart exit + weak-trade trail + weekly +2R stop (OFF until shadow results confirm)
 input bool   InpStopAtTarget  = false;    // challenge: stop all trading once equity reaches the target
@@ -125,6 +142,8 @@ string BRAKE_GV = "FTMOPLAN_BRAKE";
 string   GOLD_EVAL_GV = "FTMOPLAN_GOLD_EVAL", GOLD_ARMED_GV = "FTMOPLAN_GOLD_ARMED";
 int    g_hRsiH1 = INVALID_HANDLE, g_hAtrH1 = INVALID_HANDLE;
 datetime g_lastSomBar = 0;
+int g_oilDay = 0, g_preHolDay = 0;
+int NYSE_HOL[] = {20260101,20260119,20260216,20260403,20260525,20260619,20260703,20260907,20261126,20261225,20270101,20270118,20270215,20270326,20270531,20270618,20270705,20270906,20271125,20271224,20280117,20280221,20280414,20280529,20280619,20280704,20280904,20281123,20281225,20290101,20290115,20290219,20290330,20290528,20290619,20290704,20290903,20291122,20291225,20300101,20300121,20300218,20300419,20300527,20300619,20300704,20300902,20301128,20301225};
 string NAS_WK_GV = "FTMOPLAN_NAS_WEEK", NAS_WR_GV = "FTMOPLAN_NAS_WEEKR";
 
 struct NewsPos { ulong ticket; string sym; datetime opened; double entry; double risk; int dir; bool be; };
@@ -250,6 +269,8 @@ int OnInit()
       g_hAtrH1 = iATR(InpUS100, PERIOD_H1, 14);
       if(g_hRsiH1 == INVALID_HANDLE || g_hAtrH1 == INVALID_HANDLE) { Print("ERROR: H1 indicator handles"); return INIT_FAILED; }
      }
+   if(InpTradeOil && !SymbolSelect(InpUKOIL, true)) { PrintFormat("ERROR: %s not found (set InpUKOIL or turn InpTradeOil off)", InpUKOIL); return INIT_FAILED; }
+   if(InpTradePreHol && !SymbolSelect(InpUS500, true)) { PrintFormat("ERROR: %s not found (set InpUS500 or turn InpTradePreHol off)", InpUS500); return INIT_FAILED; }
    if(InpTradeGold && !SymbolSelect(InpXAUUSD, true)) { PrintFormat("ERROR: %s not found", InpXAUUSD); return INIT_FAILED; }
    string acct = IntegerToString(AccountInfoInteger(ACCOUNT_LOGIN));
    BRAKE_GV = "FTMOPLAN_BRAKE_" + acct;
@@ -361,6 +382,8 @@ void Step()
    if(InpTradeNews) { if(UseCsv()) ProcessCsv(); else if(InpUseTVCalendar) ProcessTV(); else ProcessCalendar(); }
    if(InpTradeNasdaq) NasdaqStep();
    if(InpTradeSom) SomStep();
+   if(InpTradeOil) OilStep();
+   if(InpTradePreHol) PreHolStep();
   }
 
 //+------------------------------------------------------------------+
@@ -402,7 +425,7 @@ void CloseAll()
       ulong t = PositionGetTicket(i);
       if(t == 0) continue;
       long mg = PositionGetInteger(POSITION_MAGIC);
-      if(!InpGuardAll && mg != InpMagicNews && mg != InpMagicNas && mg != InpMagicGold && mg != InpMagicSom) continue;
+      if(!InpGuardAll && mg != InpMagicNews && mg != InpMagicNas && mg != InpMagicGold && mg != InpMagicSom && mg != InpMagicOil && mg != InpMagicPreHol) continue;
       trade.PositionClose(t);
      }
    ArrayResize(g_pos, 0);
@@ -1327,13 +1350,105 @@ void SomStep()
   }
 
 //+------------------------------------------------------------------+
+//  shared: lots for a notional exposure of `frac` x equity
+double LotsForNotional(string sym, double frac)
+  {
+   double px = SymbolInfoDouble(sym, SYMBOL_ASK);
+   double tv = SymbolInfoDouble(sym, SYMBOL_TRADE_TICK_VALUE), ts = SymbolInfoDouble(sym, SYMBOL_TRADE_TICK_SIZE);
+   if(px <= 0 || tv <= 0 || ts <= 0) return 0;
+   double perLot = px / ts * tv;                         // account-currency value of 1 lot
+   return NormLots(sym, AccountInfoDouble(ACCOUNT_EQUITY) * frac / perLot);
+  }
+void CloseMagic(long magic, string why)
+  {
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong t = PositionGetTicket(i);
+      if(t != 0 && PositionGetInteger(POSITION_MAGIC) == magic) trade.PositionClose(t);
+     }
+   Notify(why);
+  }
+//  G) Brent trend (v1.16): once per new D1 bar
+void OilStep()
+  {
+   MqlRates d[];
+   ArraySetAsSeries(d, true);
+   int need = MathMax(InpOilSma, 61) + 2;
+   if(CopyRates(InpUKOIL, PERIOD_D1, 0, need, d) < need) return;
+   int key = (int)(d[0].time / 86400);
+   if(key == g_oilDay) return;                           // act once per day, on the first tick of a new daily bar
+   double sma = 0; for(int i = 1; i <= InpOilSma; i++) sma += d[i].close; sma /= InpOilSma;
+   double m = 0, v = 0; int n = 60; double ret[60];
+   for(int i = 0; i < n; i++) { ret[i] = d[i + 1].close / d[i + 2].close - 1; m += ret[i]; }
+   m /= n; for(int i = 0; i < n; i++) v += (ret[i] - m) * (ret[i] - m);
+   double vol = MathSqrt(v / (n - 1)) * MathSqrt(252.0);
+   if(vol <= 0) return;
+   g_oilDay = key;
+   bool want = d[1].close > sma, have = HasMagicPosition(InpMagicOil);
+   if(have && !want) { CloseMagic(InpMagicOil, StringFormat("BRENT trend OFF (close %.2f < %d-day avg %.2f) - closed", d[1].close, InpOilSma, sma)); return; }
+   if(!have && want)
+     {
+      double frac = InpOilMult * MathMin(3.0, 0.10 / vol) * SizeMult();
+      double lots = LotsForNotional(InpUKOIL, frac);
+      if(lots <= 0) { Print("OIL skip: size too small"); return; }
+      trade.SetExpertMagicNumber(InpMagicOil);
+      if(trade.Buy(lots, InpUKOIL, 0, 0, 0, "OILTREND"))
+        {
+         LogLine(StringFormat("open,OIL,%s,1,%.2f,,%.2f,,sma %.2f vol %.3f frac %.3f", InpUKOIL, lots, trade.ResultPrice(), sma, vol, frac));
+         Notify(StringFormat("BRENT trend ON: BUY %.2f lots (%.0f%% of equity notional)", lots, frac * 100));
+        }
+      else PrintFormat("OIL order failed: %d", trade.ResultRetcode());
+     }
+  }
+//  H) S&P pre-holiday (v1.16)
+bool IsNyseHoliday(int key) { for(int i = 0; i < ArraySize(NYSE_HOL); i++) if(NYSE_HOL[i] == key) return true; return false; }
+int DateKey(datetime t) { MqlDateTime s; TimeToStruct(t, s); return s.year * 10000 + s.mon * 100 + s.day; }
+bool IsTradingDayNY(datetime nyDay) { MqlDateTime s; TimeToStruct(nyDay, s); return s.day_of_week >= 1 && s.day_of_week <= 5 && !IsNyseHoliday(DateKey(nyDay)); }
+datetime NextTradingDayNY(datetime nyDay) { datetime t = nyDay + 86400; for(int i = 0; i < 10 && !IsTradingDayNY(t); i++) t += 86400; return t; }
+// a "last session before a holiday": the next trading day is more than one weekday-step away because a holiday sits between
+bool IsPreHoliday(datetime nyDay)
+  {
+   datetime nx = NextTradingDayNY(nyDay);
+   for(datetime t = nyDay + 86400; t < nx; t += 86400) if(IsNyseHoliday(DateKey(t))) return true;
+   return false;
+  }
+bool IsHalfDay(datetime nyDay) { MqlDateTime s; TimeToStruct(nyDay, s); return (s.mon == 7 && s.day == 3) || (s.mon == 12 && s.day == 24) || (s.mon == 11 && s.day_of_week == 5 && s.day >= 23 && s.day <= 29); }
+void PreHolStep()
+  {
+   datetime ny = UTCToNY(ServerToUTC(TimeCurrent()));
+   datetime nyDay = ny - (ny % 86400);
+   if(!IsTradingDayNY(nyDay)) return;
+   int mins = (int)((ny % 86400) / 60);
+   int key = DateKey(nyDay);
+   bool have = HasMagicPosition(InpMagicPreHol);
+   // exit on the pre-holiday session at 15:50 (12:50 on half days)
+   int exitAt = IsHalfDay(nyDay) ? 12 * 60 + 50 : 15 * 60 + 50;
+   if(have && IsPreHoliday(nyDay) && mins >= exitAt) { CloseMagic(InpMagicPreHol, "S&P PRE-HOLIDAY closed"); return; }
+   // safety: never hold it longer than intended
+   if(have && !IsPreHoliday(nyDay) && !IsPreHoliday(NextTradingDayNY(nyDay))) { CloseMagic(InpMagicPreHol, "S&P PRE-HOLIDAY closed (safety)"); return; }
+   // entry at 15:50 on the session before the pre-holiday session
+   if(have || key == g_preHolDay || mins < 15 * 60 + 50 || mins > 16 * 60 + 30) return;
+   if(!IsPreHoliday(NextTradingDayNY(nyDay))) return;
+   g_preHolDay = key;
+   double lots = LotsForNotional(InpUS500, InpPreHolMult * SizeMult());
+   if(lots <= 0) { Print("PREHOL skip: size too small"); return; }
+   trade.SetExpertMagicNumber(InpMagicPreHol);
+   if(trade.Buy(lots, InpUS500, 0, 0, 0, "PREHOL"))
+     {
+      LogLine(StringFormat("open,PREHOL,%s,1,%.2f,,%.2f,,,", InpUS500, lots, trade.ResultPrice()));
+      Notify(StringFormat("S&P PRE-HOLIDAY BUY %.2f lots - closes at the end of the next session", lots));
+     }
+   else PrintFormat("PREHOL order failed: %d", trade.ResultRetcode());
+  }
+
+//+------------------------------------------------------------------+
 //  log every closing deal of this EA's strategies
 void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest &req, const MqlTradeResult &res)
   {
    if(trans.type != TRADE_TRANSACTION_DEAL_ADD) return;
    if(!HistoryDealSelect(trans.deal)) return;
    long mg = HistoryDealGetInteger(trans.deal, DEAL_MAGIC);
-   if(mg != InpMagicNews && mg != InpMagicNas && mg != InpMagicGold && mg != InpMagicSom) return;
+   if(mg != InpMagicNews && mg != InpMagicNas && mg != InpMagicGold && mg != InpMagicSom && mg != InpMagicOil && mg != InpMagicPreHol) return;
    if(HistoryDealGetInteger(trans.deal, DEAL_ENTRY) != DEAL_ENTRY_OUT) return;
    if(mg == InpMagicGold && HistoryDealGetInteger(trans.deal, DEAL_REASON) == DEAL_REASON_SL)
      {
@@ -1344,7 +1459,7 @@ void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest 
    double pnl = HistoryDealGetDouble(trans.deal, DEAL_PROFIT) + HistoryDealGetDouble(trans.deal, DEAL_SWAP) +
                 HistoryDealGetDouble(trans.deal, DEAL_COMMISSION);
    int digits = (int)SymbolInfoInteger(sym, SYMBOL_DIGITS);
-   LogLine(StringFormat("close,%s,%s,,%.2f,,%s,,pnl %.2f", mg == InpMagicNas ? "NASDAQ" : (mg == InpMagicGold ? "GOLD" : (mg == InpMagicSom ? "SOM" : "NEWS")), sym,
+   LogLine(StringFormat("close,%s,%s,,%.2f,,%s,,pnl %.2f", mg == InpMagicNas ? "NASDAQ" : (mg == InpMagicGold ? "GOLD" : (mg == InpMagicSom ? "SOM" : (mg == InpMagicOil ? "OIL" : (mg == InpMagicPreHol ? "PREHOL" : "NEWS")))), sym,
                         HistoryDealGetDouble(trans.deal, DEAL_VOLUME),
                         DoubleToString(HistoryDealGetDouble(trans.deal, DEAL_PRICE), digits), pnl));
    if((InpShadow || InpNasImprove) && mg == InpMagicNas) ShadowClose(pnl, HistoryDealGetDouble(trans.deal, DEAL_PRICE));
