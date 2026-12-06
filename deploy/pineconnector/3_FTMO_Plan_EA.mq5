@@ -1,5 +1,5 @@
 //+------------------------------------------------------------------+
-//|  FTMO_Plan_EA.mq5  v1.19                                         |
+//|  FTMO_Plan_EA.mq5  v1.20                                         |
 //|  Runs inside MT5 (same account as PineConnector):                |
 //|   A) US/CA economic-news surprise strategy (6 instruments)       |
 //|   B) Nasdaq lunch-RSI 1:3 strategy (replaces the Pine version)   |
@@ -45,10 +45,14 @@
 //        DIP-BUY GERMANY + GOLD (L): same rule family as Japan: last session close above its 100-day average and
 //        RSI(2) < 20 -> buy at the next session open (GER40 09:00 Berlin, gold at the new daily bar), size
 //        InpDipMult x equity notional; exit at the next open after a close above the 5-day average or after 10 sessions.
+//  v1.20 VIX BRAKE: every new trade is sized at half when yesterday's VIX close was above InpVixHigh (30).
+//        BITCOIN DIP-BUY (M): last daily close above its 50-day average and RSI(2) < 10 -> buy BTCUSD at the new
+//        daily bar, InpBtcMult x equity notional; exit at the next daily open after a close above the 5-day average or
+//        after 10 days.
 //  DATA: live/demo = MT5 economic calendar; Strategy Tester = news_events.csv (MQL5\Files).
 //+------------------------------------------------------------------+
 #property copyright "ETF-bot research"
-#property version   "1.19"
+#property version   "1.20"
 #property tester_file "news_events.csv"
 #include <Trade\Trade.mqh>
 
@@ -64,6 +68,7 @@ input string InpUKOIL  = "UKOIL.cash";
 input string InpUS500  = "US500.cash";
 input string InpJP225  = "JP225.cash";
 input string InpGER40  = "GER40.cash";
+input string InpBTC    = "BTCUSD";
 
 input group "A) News strategy"
 input bool   InpTradeNews     = true;
@@ -161,6 +166,13 @@ input double InpDipMult       = 0.5;      // notional as a multiple of equity
 input long   InpMagicDipGer   = 26110519;
 input long   InpMagicDipGold  = 26110520;
 
+input group "M) VIX brake + Bitcoin dip-buy (v1.20)"
+input bool   InpVixBrake      = true;
+input double InpVixHigh       = 30.0;     // halve new trades when yesterday's VIX close is above this
+input bool   InpTradeBtc      = true;
+input double InpBtcMult       = 0.25;     // notional as a multiple of equity
+input long   InpMagicBtc      = 26110521;
+
 input group "E) Improvements"
 input bool   InpNasImprove    = false;    // Nasdaq: smart exit + weak-trade trail + weekly +2R stop (OFF until shadow results confirm)
 input bool   InpStopAtTarget  = false;    // challenge: stop all trading once equity reaches the target
@@ -191,7 +203,9 @@ datetime g_lastSomBar = 0;
 int g_oilDay = 0, g_preHolDay = 0, g_aftTradedDay = 0;
 datetime g_lastAftBar = 0;
 int g_jpDay = 0, g_techDay = 0, g_gerDay = 0, g_xauDipDay = 0;
-bool g_techOk = true;
+bool g_techOk = true, g_vixHigh = false;
+datetime g_vixChecked = 0;
+int g_btcDay = 0;
 string g_techSyms[];
 int NYSE_HOL[] = {20260101,20260119,20260216,20260403,20260525,20260619,20260703,20260907,20261126,20261225,20270101,20270118,20270215,20270326,20270531,20270618,20270705,20270906,20271125,20271224,20280117,20280221,20280414,20280529,20280619,20280704,20280904,20281123,20281225,20290101,20290115,20290219,20290330,20290528,20290619,20290704,20290903,20291122,20291225,20300101,20300121,20300218,20300419,20300527,20300619,20300704,20300902,20301128,20301225};
 string NAS_WK_GV = "FTMOPLAN_NAS_WEEK", NAS_WR_GV = "FTMOPLAN_NAS_WEEKR";
@@ -338,6 +352,7 @@ int OnInit()
       if(k != 5) { g_techOk = false; Print("WARNING: InpTechStocks needs 5 symbols - big-tech regime part switched OFF"); }
       if(g_techOk && !SymbolSelect(InpUS100, true)) g_techOk = false;
      }
+   if(InpTradeBtc && !SymbolSelect(InpBTC, true)) { PrintFormat("ERROR: %s not found (set InpBTC or turn InpTradeBtc off)", InpBTC); return INIT_FAILED; }
    if(InpTradeDipGer && !SymbolSelect(InpGER40, true)) { PrintFormat("ERROR: %s not found (set InpGER40 or turn InpTradeDipGer off)", InpGER40); return INIT_FAILED; }
    if(InpTradeJp && !SymbolSelect(InpJP225, true)) { PrintFormat("ERROR: %s not found (set InpJP225 or turn InpTradeJp off)", InpJP225); return INIT_FAILED; }
    if(InpTradePreHol && !SymbolSelect(InpUS500, true)) { PrintFormat("ERROR: %s not found (set InpUS500 or turn InpTradePreHol off)", InpUS500); return INIT_FAILED; }
@@ -455,10 +470,12 @@ void Step()
    if(InpTradeOil) OilStep();
    if(InpTradePreHol) PreHolStep();
    if(InpTradeAft) AftStep();
+   if(InpVixBrake) UpdateVix();
    if(InpTradeJp) JpStep();
    if(InpTradeTech && g_techOk) TechStep();
    if(InpTradeDipGer) GerDipStep();
    if(InpTradeDipGold) GoldDipStep();
+   if(InpTradeBtc) BtcDipStep();
   }
 
 //+------------------------------------------------------------------+
@@ -500,14 +517,16 @@ void CloseAll()
       ulong t = PositionGetTicket(i);
       if(t == 0) continue;
       long mg = PositionGetInteger(POSITION_MAGIC);
-      if(!InpGuardAll && mg != InpMagicNews && mg != InpMagicNas && mg != InpMagicGold && mg != InpMagicSom && mg != InpMagicOil && mg != InpMagicPreHol && mg != InpMagicAft && mg != InpMagicJp && mg != InpMagicTech && mg != InpMagicDipGer && mg != InpMagicDipGold) continue;
+      if(!InpGuardAll && mg != InpMagicNews && mg != InpMagicNas && mg != InpMagicGold && mg != InpMagicSom && mg != InpMagicOil && mg != InpMagicPreHol && mg != InpMagicAft && mg != InpMagicJp && mg != InpMagicTech && mg != InpMagicDipGer && mg != InpMagicDipGold && mg != InpMagicBtc) continue;
       trade.PositionClose(t);
      }
    ArrayResize(g_pos, 0);
   }
 double SizeMult()
   {
-   return (AccountInfoDouble(ACCOUNT_EQUITY) < InpStartBalance * (1.0 - InpHalfBelowPct / 100.0)) ? 0.5 : 1.0;
+   double m = (AccountInfoDouble(ACCOUNT_EQUITY) < InpStartBalance * (1.0 - InpHalfBelowPct / 100.0)) ? 0.5 : 1.0;
+   if(InpVixBrake && g_vixHigh) m *= 0.5;
+   return m;
   }
 
 //+------------------------------------------------------------------+
@@ -1674,12 +1693,12 @@ bool IsEUDST(datetime utc)
    return utc >= LastSunday(d.year, 3) + 3600 && utc < LastSunday(d.year, 10) + 3600;
   }
 // shared decision: closes oldest..newest, times (UTC) of those closes
-void DipDecide(string sym, long magic, double mult, const double &cl[], const datetime &tm[], string tag)
+void DipDecide(string sym, long magic, double mult, const double &cl[], const datetime &tm[], string tag, int smaLen = 100, double rsiBelow = 20)
   {
    int n = ArraySize(cl);
-   if(n < 102) return;
+   if(n < smaLen + 2) return;
    int L = n - 1;
-   double sma = 0; for(int i = L - 99; i <= L; i++) sma += cl[i]; sma /= 100;
+   double sma = 0; for(int i = L - smaLen + 1; i <= L; i++) sma += cl[i]; sma /= smaLen;
    double sma5 = 0; for(int i = L - 4; i <= L; i++) sma5 += cl[i]; sma5 /= 5;
    double rsi = WilderRsi(cl, 2, L);
    if(HasMagicPosition(magic))
@@ -1691,7 +1710,7 @@ void DipDecide(string sym, long magic, double mult, const double &cl[], const da
       if(cl[L] > sma5 || sessions >= 10) CloseMagic(magic, StringFormat("%s DIP closed (%d sessions)", tag, sessions));
       return;
      }
-   if(cl[L] > sma && rsi < 20)
+   if(cl[L] > sma && rsi < rsiBelow)
      {
       double lots = LotsForNotional(sym, mult * SizeMult());
       if(lots <= 0) { PrintFormat("%s DIP skip: size too small", tag); return; }
@@ -1747,6 +1766,35 @@ void GoldDipStep()
    DipDecide(InpXAUUSD, InpMagicDipGold, InpDipMult, cl, tm, "XAU");
   }
 
+//  M) VIX brake + Bitcoin dip-buy (v1.20)
+void UpdateVix()
+  {
+   if(TimeCurrent() - g_vixChecked < 3 * 3600) return;     // refresh every 3 hours
+   g_vixChecked = TimeCurrent();
+   datetime ny = UTCToNY(ServerToUTC(TimeCurrent()));
+   int cutoff = DateKey(ny - 86400);                         // up to yesterday's close (New York date)
+   double v[];
+   int n = YahooDaily("%5EVIX", cutoff, v);
+   if(n <= 0) { Print("VIX: could not fetch (WebRequest to query1.finance.yahoo.com allowed?) - keeping last state"); return; }
+   bool was = g_vixHigh;
+   g_vixHigh = v[n - 1] > InpVixHigh;
+   if(g_vixHigh != was) Notify(StringFormat("VIX BRAKE %s (VIX close %.1f)", g_vixHigh ? "ON - new trades at half size" : "OFF", v[n - 1]));
+  }
+void BtcDipStep()
+  {
+   MqlRates d[];
+   ArraySetAsSeries(d, false);
+   int n = CopyRates(InpBTC, PERIOD_D1, 0, 120, d);
+   if(n < 60) return;
+   int key = (int)(d[n - 1].time / 86400);
+   if(key == g_btcDay) return;
+   g_btcDay = key;
+   double cl[]; datetime tm[];
+   ArrayResize(cl, n - 1); ArrayResize(tm, n - 1);
+   for(int i = 0; i < n - 1; i++) { cl[i] = d[i].close; tm[i] = ServerToUTC(d[i].time) + 86400; }
+   DipDecide(InpBTC, InpMagicBtc, InpBtcMult, cl, tm, "BTC", 50, 10);
+  }
+
 //+------------------------------------------------------------------+
 //  log every closing deal of this EA's strategies
 void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest &req, const MqlTradeResult &res)
@@ -1754,7 +1802,7 @@ void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest 
    if(trans.type != TRADE_TRANSACTION_DEAL_ADD) return;
    if(!HistoryDealSelect(trans.deal)) return;
    long mg = HistoryDealGetInteger(trans.deal, DEAL_MAGIC);
-   if(mg != InpMagicNews && mg != InpMagicNas && mg != InpMagicGold && mg != InpMagicSom && mg != InpMagicOil && mg != InpMagicPreHol && mg != InpMagicAft && mg != InpMagicJp && mg != InpMagicTech && mg != InpMagicDipGer && mg != InpMagicDipGold) return;
+   if(mg != InpMagicNews && mg != InpMagicNas && mg != InpMagicGold && mg != InpMagicSom && mg != InpMagicOil && mg != InpMagicPreHol && mg != InpMagicAft && mg != InpMagicJp && mg != InpMagicTech && mg != InpMagicDipGer && mg != InpMagicDipGold && mg != InpMagicBtc) return;
    if(HistoryDealGetInteger(trans.deal, DEAL_ENTRY) != DEAL_ENTRY_OUT) return;
    if(mg == InpMagicGold && HistoryDealGetInteger(trans.deal, DEAL_REASON) == DEAL_REASON_SL)
      {
@@ -1765,7 +1813,7 @@ void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest 
    double pnl = HistoryDealGetDouble(trans.deal, DEAL_PROFIT) + HistoryDealGetDouble(trans.deal, DEAL_SWAP) +
                 HistoryDealGetDouble(trans.deal, DEAL_COMMISSION);
    int digits = (int)SymbolInfoInteger(sym, SYMBOL_DIGITS);
-   LogLine(StringFormat("close,%s,%s,,%.2f,,%s,,pnl %.2f", mg == InpMagicNas ? "NASDAQ" : (mg == InpMagicGold ? "GOLD" : (mg == InpMagicSom ? "SOM" : (mg == InpMagicOil ? "OIL" : (mg == InpMagicPreHol ? "PREHOL" : (mg == InpMagicAft ? "NASAFT" : (mg == InpMagicJp ? "JPDIP" : (mg == InpMagicTech ? "TECH" : (mg == InpMagicDipGer ? "GERDIP" : (mg == InpMagicDipGold ? "XAUDIP" : "NEWS"))))))))), sym,
+   LogLine(StringFormat("close,%s,%s,,%.2f,,%s,,pnl %.2f", mg == InpMagicNas ? "NASDAQ" : (mg == InpMagicGold ? "GOLD" : (mg == InpMagicSom ? "SOM" : (mg == InpMagicOil ? "OIL" : (mg == InpMagicPreHol ? "PREHOL" : (mg == InpMagicAft ? "NASAFT" : (mg == InpMagicJp ? "JPDIP" : (mg == InpMagicTech ? "TECH" : (mg == InpMagicDipGer ? "GERDIP" : (mg == InpMagicDipGold ? "XAUDIP" : (mg == InpMagicBtc ? "BTCDIP" : "NEWS")))))))))), sym,
                         HistoryDealGetDouble(trans.deal, DEAL_VOLUME),
                         DoubleToString(HistoryDealGetDouble(trans.deal, DEAL_PRICE), digits), pnl));
    if((InpShadow || InpNasImprove) && mg == InpMagicNas) ShadowClose(pnl, HistoryDealGetDouble(trans.deal, DEAL_PRICE));
