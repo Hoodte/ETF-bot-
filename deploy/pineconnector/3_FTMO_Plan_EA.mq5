@@ -1,5 +1,5 @@
 //+------------------------------------------------------------------+
-//|  FTMO_Plan_EA.mq5  v1.14                                         |
+//|  FTMO_Plan_EA.mq5  v1.15                                         |
 //|  Runs inside MT5 (same account as PineConnector):                |
 //|   A) US/CA economic-news surprise strategy (6 instruments)       |
 //|   B) Nasdaq lunch-RSI 1:3 strategy (replaces the Pine version)   |
@@ -25,10 +25,14 @@
 //        Nasdaq improvements behind InpNasImprove (default OFF), optional stop at challenge target.
 //        Safety fix: equity 0 while (re)connecting is ignored (it used to trigger the brake + zero divide);
 //        brake / gold / weekly memory is kept per account login.
+//  v1.15 START-OF-MONTH NASDAQ (strategy E, research 2026-12-06): during the first 5 New York trading days
+//        of each month, an H1 bar that closes with RSI(14) > 65 -> buy US100 at market. Stop 2 x ATR(14),
+//        target 4 x ATR(14) of that H1 bar, risk InpSomRiskPct (0.5%). One position at a time; it may be held past
+//        the 5-day window until stop or target. Half-size rule now starts at -4% (was -5%).
 //  DATA: live/demo = MT5 economic calendar; Strategy Tester = news_events.csv (MQL5\Files).
 //+------------------------------------------------------------------+
 #property copyright "ETF-bot research"
-#property version   "1.14"
+#property version   "1.15"
 #property tester_file "news_events.csv"
 #include <Trade\Trade.mqh>
 
@@ -69,7 +73,7 @@ input group "C) FTMO safety (whole account)"
 input bool   InpGuardOn       = true;
 input double InpDayStopPct    = 2.0;      // close everything after this daily loss %
 input double InpBrakePct      = 8.0;      // stop ALL trading if equity falls this % below start balance
-input double InpHalfBelowPct  = 5.0;      // half size when equity is this % below start balance
+input double InpHalfBelowPct  = 4.0;       // half size when equity is this % below start balance
 input double InpStartBalance  = 100000;
 input bool   InpGuardAll      = true;     // guard closes ALL positions (incl. PineConnector gold)
 input bool   InpResetBrake    = false;    // set true once to clear a triggered brake
@@ -84,6 +88,15 @@ input double InpGoldStopPct   = 5.0;      // stop % below entry
 input double InpGoldTrailPct  = 10.0;     // trailing stop % below the highest price since entry (0 = off)
 input bool   InpGoldStatusPush = true;    // daily phone message with the 3 votes (compare with TradingView)
 input long   InpMagicGold     = 26110512;
+
+input group "F) Start-of-month Nasdaq (v1.15)"
+input bool   InpTradeSom      = true;
+input double InpSomRiskPct    = 0.5;      // % of equity risked per trade (stop hit)
+input double InpSomRsiLevel   = 65.0;
+input int    InpSomDays       = 5;        // first N New York trading days of the month
+input double InpSomStopAtr    = 2.0;
+input double InpSomTgtAtr     = 4.0;
+input long   InpMagicSom      = 26110513;
 
 input group "E) Improvements"
 input bool   InpNasImprove    = false;    // Nasdaq: smart exit + weak-trade trail + weekly +2R stop (OFF until shadow results confirm)
@@ -110,6 +123,8 @@ bool   g_locked = false;
 bool   g_brake = false;
 string BRAKE_GV = "FTMOPLAN_BRAKE";
 string   GOLD_EVAL_GV = "FTMOPLAN_GOLD_EVAL", GOLD_ARMED_GV = "FTMOPLAN_GOLD_ARMED";
+int    g_hRsiH1 = INVALID_HANDLE, g_hAtrH1 = INVALID_HANDLE;
+datetime g_lastSomBar = 0;
 string NAS_WK_GV = "FTMOPLAN_NAS_WEEK", NAS_WR_GV = "FTMOPLAN_NAS_WEEKR";
 
 struct NewsPos { ulong ticket; string sym; datetime opened; double entry; double risk; int dir; bool be; };
@@ -228,6 +243,13 @@ int OnInit()
       g_hAtr = iATR(InpUS100, PERIOD_M15, 14);
       if(g_hRsi == INVALID_HANDLE || g_hAtr == INVALID_HANDLE) { Print("ERROR: indicator handles"); return INIT_FAILED; }
      }
+   if(InpTradeSom)
+     {
+      if(!SymbolSelect(InpUS100, true)) { PrintFormat("ERROR: %s not found", InpUS100); return INIT_FAILED; }
+      g_hRsiH1 = iRSI(InpUS100, PERIOD_H1, 14, PRICE_CLOSE);
+      g_hAtrH1 = iATR(InpUS100, PERIOD_H1, 14);
+      if(g_hRsiH1 == INVALID_HANDLE || g_hAtrH1 == INVALID_HANDLE) { Print("ERROR: H1 indicator handles"); return INIT_FAILED; }
+     }
    if(InpTradeGold && !SymbolSelect(InpXAUUSD, true)) { PrintFormat("ERROR: %s not found", InpXAUUSD); return INIT_FAILED; }
    string acct = IntegerToString(AccountInfoInteger(ACCOUNT_LOGIN));
    BRAKE_GV = "FTMOPLAN_BRAKE_" + acct;
@@ -338,6 +360,7 @@ void Step()
    if(InpTradeGold) GoldStep();
    if(InpTradeNews) { if(UseCsv()) ProcessCsv(); else if(InpUseTVCalendar) ProcessTV(); else ProcessCalendar(); }
    if(InpTradeNasdaq) NasdaqStep();
+   if(InpTradeSom) SomStep();
   }
 
 //+------------------------------------------------------------------+
@@ -379,7 +402,7 @@ void CloseAll()
       ulong t = PositionGetTicket(i);
       if(t == 0) continue;
       long mg = PositionGetInteger(POSITION_MAGIC);
-      if(!InpGuardAll && mg != InpMagicNews && mg != InpMagicNas && mg != InpMagicGold) continue;
+      if(!InpGuardAll && mg != InpMagicNews && mg != InpMagicNas && mg != InpMagicGold && mg != InpMagicSom) continue;
       trade.PositionClose(t);
      }
    ArrayResize(g_pos, 0);
@@ -1244,13 +1267,73 @@ void NasdaqStep()
   }
 
 //+------------------------------------------------------------------+
+//  F) start-of-month Nasdaq (v1.15)
+bool HasMagicPosition(long magic)
+  {
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong t = PositionGetTicket(i);
+      if(t != 0 && PositionGetInteger(POSITION_MAGIC) == magic) return true;
+     }
+   return false;
+  }
+// rank (0 = first) of this bar's New York date among the New York dates that have H1 bars this month
+int SomDayRank(datetime barTime)
+  {
+   int key = NYDayKey(barTime), month = key / 100;
+   int sh = iBarShift(InpUS100, PERIOD_H1, barTime, false);
+   if(sh < 0) return 99;
+   int rank = 0, last = key;
+   for(int i = sh + 1; i < sh + 24 * 40; i++)
+     {
+      datetime t = iTime(InpUS100, PERIOD_H1, i);
+      if(t == 0) break;
+      int k = NYDayKey(t);
+      if(k / 100 != month) break;
+      if(k != last) { rank++; last = k; }
+     }
+   return rank;
+  }
+void SomStep()
+  {
+   datetime bar0 = iTime(InpUS100, PERIOD_H1, 0);
+   if(bar0 == 0 || bar0 == g_lastSomBar) return;            // act once, right after an H1 bar closes
+   g_lastSomBar = bar0;
+   datetime sigBar = iTime(InpUS100, PERIOD_H1, 1);
+   if(sigBar == 0 || HasMagicPosition(InpMagicSom)) return;
+   if(SomDayRank(sigBar) >= InpSomDays) return;
+   double rsi[1], atr[1];
+   if(CopyBuffer(g_hRsiH1, 0, 1, 1, rsi) != 1 || CopyBuffer(g_hAtrH1, 0, 1, 1, atr) != 1) return;
+   if(rsi[0] <= InpSomRsiLevel || atr[0] <= 0) return;
+   double ask = SymbolInfoDouble(InpUS100, SYMBOL_ASK);
+   double tv = SymbolInfoDouble(InpUS100, SYMBOL_TRADE_TICK_VALUE);
+   double ts = SymbolInfoDouble(InpUS100, SYMBOL_TRADE_TICK_SIZE);
+   if(ask <= 0 || tv <= 0 || ts <= 0) return;
+   double stopDist = InpSomStopAtr * atr[0], tgtDist = InpSomTgtAtr * atr[0];
+   double riskMoney = AccountInfoDouble(ACCOUNT_EQUITY) * InpSomRiskPct / 100.0 * SizeMult();
+   double lots = NormLots(InpUS100, riskMoney / ((stopDist / ts) * tv));
+   if(lots <= 0) { Print("SOM skip: size too small"); return; }
+   int digits = (int)SymbolInfoInteger(InpUS100, SYMBOL_DIGITS);
+   double sl = NormalizeDouble(ask - stopDist, digits), tp = NormalizeDouble(ask + tgtDist, digits);
+   trade.SetExpertMagicNumber(InpMagicSom);
+   if(trade.Buy(lots, InpUS100, 0, sl, tp, "SOM"))
+     {
+      LogLine(StringFormat("open,SOM,%s,1,%.2f,%s,%s,%d,rsi %.1f atr %.2f day %d", InpUS100, lots, DoubleToString(ask, digits),
+                           DoubleToString(trade.ResultPrice(), digits), (int)SymbolInfoInteger(InpUS100, SYMBOL_SPREAD), rsi[0], atr[0], SomDayRank(sigBar) + 1));
+      Notify(StringFormat("START-OF-MONTH NASDAQ BUY %.2f lots, SL %s TP %s (RSI %.1f, day %d)", lots, DoubleToString(sl, digits),
+                          DoubleToString(tp, digits), rsi[0], SomDayRank(sigBar) + 1));
+     }
+   else PrintFormat("SOM order failed: %d", trade.ResultRetcode());
+  }
+
+//+------------------------------------------------------------------+
 //  log every closing deal of this EA's strategies
 void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest &req, const MqlTradeResult &res)
   {
    if(trans.type != TRADE_TRANSACTION_DEAL_ADD) return;
    if(!HistoryDealSelect(trans.deal)) return;
    long mg = HistoryDealGetInteger(trans.deal, DEAL_MAGIC);
-   if(mg != InpMagicNews && mg != InpMagicNas && mg != InpMagicGold) return;
+   if(mg != InpMagicNews && mg != InpMagicNas && mg != InpMagicGold && mg != InpMagicSom) return;
    if(HistoryDealGetInteger(trans.deal, DEAL_ENTRY) != DEAL_ENTRY_OUT) return;
    if(mg == InpMagicGold && HistoryDealGetInteger(trans.deal, DEAL_REASON) == DEAL_REASON_SL)
      {
@@ -1261,7 +1344,7 @@ void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest 
    double pnl = HistoryDealGetDouble(trans.deal, DEAL_PROFIT) + HistoryDealGetDouble(trans.deal, DEAL_SWAP) +
                 HistoryDealGetDouble(trans.deal, DEAL_COMMISSION);
    int digits = (int)SymbolInfoInteger(sym, SYMBOL_DIGITS);
-   LogLine(StringFormat("close,%s,%s,,%.2f,,%s,,pnl %.2f", mg == InpMagicNas ? "NASDAQ" : (mg == InpMagicGold ? "GOLD" : "NEWS"), sym,
+   LogLine(StringFormat("close,%s,%s,,%.2f,,%s,,pnl %.2f", mg == InpMagicNas ? "NASDAQ" : (mg == InpMagicGold ? "GOLD" : (mg == InpMagicSom ? "SOM" : "NEWS")), sym,
                         HistoryDealGetDouble(trans.deal, DEAL_VOLUME),
                         DoubleToString(HistoryDealGetDouble(trans.deal, DEAL_PRICE), digits), pnl));
    if((InpShadow || InpNasImprove) && mg == InpMagicNas) ShadowClose(pnl, HistoryDealGetDouble(trans.deal, DEAL_PRICE));
