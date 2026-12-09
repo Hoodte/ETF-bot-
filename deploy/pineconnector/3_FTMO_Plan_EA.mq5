@@ -1,5 +1,5 @@
 //+------------------------------------------------------------------+
-//|  FTMO_Plan_EA.mq5  v1.22                                         |
+//|  FTMO_Plan_EA.mq5  v1.23                                         |
 //|  Runs inside MT5 (same account as PineConnector):                |
 //|   A) US/CA economic-news surprise strategy (6 instruments)       |
 //|   B) Nasdaq lunch-RSI 1:3 strategy (replaces the Pine version)   |
@@ -61,10 +61,13 @@
 //        Both share a cap on total stock exposure (InpStockCapPct % of equity) because stock CFDs use 1:1 margin on a
 //        Swing account. MARGIN CHECK: every notional-sized trade (all dip/trend/regime parts) is shrunk or skipped so
 //        free margin stays above InpMinFreeMarginPct % of equity. Missing stock symbols are skipped (warning in log).
+//  v1.23 SIZE SCALE: InpSizeScale multiplies EVERY trade's size (0.75 = 3/4 size for a challenge, 1.0 once funded).
+//        Defaults switched to the 7 strongest parts (Nasdaq lunch + afternoon, news, gold macro, big-tech regime,
+//        big-tech stocks, Bitcoin dips). The other 7 are OFF by default and can be switched back on in Inputs.
 //  DATA: live/demo = MT5 economic calendar; Strategy Tester = news_events.csv (MQL5\Files).
 //+------------------------------------------------------------------+
 #property copyright "ETF-bot research"
-#property version   "1.22"
+#property version   "1.23"
 #property tester_file "news_events.csv"
 #include <Trade\Trade.mqh>
 
@@ -112,6 +115,7 @@ input double InpDayStopPct    = 2.0;      // close everything after this daily l
 input double InpBrakePct      = 8.0;      // stop ALL trading if equity falls this % below start balance
 input double InpHalfBelowPct  = 4.0;       // half size when equity is this % below start balance
 input double InpStartBalance  = 100000;
+input double InpSizeScale     = 0.75;     // v1.23: x every trade size (0.75 for a challenge, 1.0 when funded)
 input bool   InpGuardAll      = true;     // guard closes ALL positions (incl. PineConnector gold)
 input bool   InpResetBrake    = false;    // set true once to clear a triggered brake
 input bool   InpSkipGoldIfNetting = true;
@@ -127,7 +131,7 @@ input bool   InpGoldStatusPush = true;    // daily phone message with the 3 vote
 input long   InpMagicGold     = 26110512;
 
 input group "F) Start-of-month Nasdaq (v1.15)"
-input bool   InpTradeSom      = true;
+input bool   InpTradeSom      = false;
 input double InpSomRiskPct    = 0.5;      // % of equity risked per trade (stop hit)
 input double InpSomRsiLevel   = 65.0;
 input int    InpSomDays       = 5;        // first N New York trading days of the month
@@ -136,13 +140,13 @@ input double InpSomTgtAtr     = 4.0;
 input long   InpMagicSom      = 26110513;
 
 input group "G) Brent trend (v1.16)"
-input bool   InpTradeOil      = true;
+input bool   InpTradeOil      = false;
 input double InpOilMult       = 0.3;      // plan size multiplier on a 10%-volatility position
 input int    InpOilSma        = 100;
 input long   InpMagicOil      = 26110514;
 
 input group "H) S&P pre-holiday (v1.16)"
-input bool   InpTradePreHol   = true;
+input bool   InpTradePreHol   = false;
 input double InpPreHolMult    = 1.0;      // position notional as a multiple of equity
 input long   InpMagicPreHol   = 26110515;
 
@@ -155,7 +159,7 @@ input double InpAftTgtAtr     = 3.0;
 input long   InpMagicAft      = 26110516;
 
 input group "J) Japan 225 dip-buy (v1.18)"
-input bool   InpTradeJp       = true;
+input bool   InpTradeJp       = false;
 input double InpJpMult        = 1.0;      // position notional as a multiple of equity
 input int    InpJpSma         = 100;
 input int    InpJpRsiLen      = 3;
@@ -172,8 +176,8 @@ input int    InpTechNeed      = 4;
 input long   InpMagicTech     = 26110518;
 
 input group "L) Dip-buy Germany 40 + gold (v1.19)"
-input bool   InpTradeDipGer   = true;
-input bool   InpTradeDipGold  = true;
+input bool   InpTradeDipGer   = false;
+input bool   InpTradeDipGold  = false;
 input double InpDipMult       = 0.5;      // notional as a multiple of equity
 input long   InpMagicDipGer   = 26110519;
 input long   InpMagicDipGold  = 26110520;
@@ -186,7 +190,7 @@ input double InpBtcMult       = 0.25;     // notional as a multiple of equity
 input long   InpMagicBtc      = 26110521;
 
 input group "N) Gold turn-of-month (v1.21)"
-input bool   InpTradeGoldTom  = true;
+input bool   InpTradeGoldTom  = false;
 input double InpGoldTomMult   = 0.5;      // notional as a multiple of equity
 input int    InpGoldTomDays   = 5;        // weekdays held into the new month
 input long   InpMagicGoldTom  = 26110522;
@@ -421,7 +425,7 @@ int OnInit()
      }
    EventSetTimer(5);
    ResetDay();
-   Notify(StringFormat("EA v1.14 started. news=%s nasdaq=%s gold=%s improve=%s guard=%s account=%s", InpTradeNews ? "on" : "off",
+   Notify(StringFormat("EA v1.23 started. size x%.2f, start %.0f. news=%s nasdaq=%s gold=%s improve=%s guard=%s account=%s", InpSizeScale, InpStartBalance, InpTradeNews ? "on" : "off",
                        InpTradeNasdaq ? "on" : "off", InpTradeGold ? "on" : "off", InpNasImprove ? "ON" : "off",
                        InpGuardOn ? "on" : "off", netting ? "NETTING" : "hedging"));
    if(InpTradeGold) GoldEvaluate(false);      // show today's 3 votes (no trading at start-up)
@@ -576,7 +580,7 @@ void CloseAll()
   }
 double SizeMult()
   {
-   double m = (AccountInfoDouble(ACCOUNT_EQUITY) < InpStartBalance * (1.0 - InpHalfBelowPct / 100.0)) ? 0.5 : 1.0;
+   double m = InpSizeScale * ((AccountInfoDouble(ACCOUNT_EQUITY) < InpStartBalance * (1.0 - InpHalfBelowPct / 100.0)) ? 0.5 : 1.0);
    if(InpVixBrake && g_vixHigh) m *= 0.5;
    return m;
   }
