@@ -1,5 +1,5 @@
 //+------------------------------------------------------------------+
-//|  FTMO_Plan_EA.mq5  v1.21                                         |
+//|  FTMO_Plan_EA.mq5  v1.22                                         |
 //|  Runs inside MT5 (same account as PineConnector):                |
 //|   A) US/CA economic-news surprise strategy (6 instruments)       |
 //|   B) Nasdaq lunch-RSI 1:3 strategy (replaces the Pine version)   |
@@ -52,10 +52,19 @@
 //  v1.21 GOLD TURN-OF-MONTH (N): at the start of the daily bar of the last weekday of each month, buy XAUUSD
 //        (InpGoldTomMult x equity notional) and hold through the first 5 weekdays of the new month; close at the start
 //        of the 6th weekday's daily bar.
+//  v1.22 BIG-TECH STOCKS (O), checked at 15:50 NY on stock CFDs (AAPL MSFT GOOG AMZN META NVDA AMD INTC TSLA NFLX):
+//        EARNINGS DRIFT: today's open gapped > InpDriftGap % from yesterday's close on > InpDriftVolMult x the 20-day
+//        average (tick) volume -> trade in the direction of today's move (buy if up, sell if down), InpDriftMult x
+//        equity notional, close after InpDriftHold sessions. Max InpDriftMax open.
+//        STOCK DIPS: close above the 200-day average and RSI(2) < InpStkDipRsi -> buy InpStkDipMult x equity notional;
+//        close when price is above the 5-day average or after 10 sessions. Max InpStkDipMax open.
+//        Both share a cap on total stock exposure (InpStockCapPct % of equity) because stock CFDs use 1:1 margin on a
+//        Swing account. MARGIN CHECK: every notional-sized trade (all dip/trend/regime parts) is shrunk or skipped so
+//        free margin stays above InpMinFreeMarginPct % of equity. Missing stock symbols are skipped (warning in log).
 //  DATA: live/demo = MT5 economic calendar; Strategy Tester = news_events.csv (MQL5\Files).
 //+------------------------------------------------------------------+
 #property copyright "ETF-bot research"
-#property version   "1.21"
+#property version   "1.22"
 #property tester_file "news_events.csv"
 #include <Trade\Trade.mqh>
 
@@ -182,6 +191,24 @@ input double InpGoldTomMult   = 0.5;      // notional as a multiple of equity
 input int    InpGoldTomDays   = 5;        // weekdays held into the new month
 input long   InpMagicGoldTom  = 26110522;
 
+input group "O) Big-tech stocks: earnings drift + dips (v1.22)"
+input string InpStockSyms     = "AAPL,MSFT,GOOG,AMZN,META,NVDA,AMD,INTC,TSLA,NFLX";   // FTMO stock CFD names
+input bool   InpTradeDrift    = true;
+input double InpDriftMult     = 0.15;     // notional per trade as a multiple of equity
+input double InpDriftGap      = 4.0;      // % gap from yesterday's close to today's open
+input double InpDriftVolMult  = 2.5;      // today's volume vs 20-day average
+input int    InpDriftHold     = 20;       // sessions held
+input int    InpDriftMax      = 3;        // max open drift trades
+input bool   InpTradeStkDip   = true;
+input double InpStkDipMult    = 0.10;     // notional per trade as a multiple of equity
+input double InpStkDipRsi     = 10.0;     // RSI(2) below this
+input int    InpStkDipSma     = 200;      // and close above this daily average
+input int    InpStkDipMax     = 3;        // max open stock-dip trades
+input double InpStockCapPct   = 40.0;     // max total stock exposure, % of equity (stock CFDs are 1:1 margin on Swing)
+input double InpMinFreeMarginPct = 20.0;  // never let a new notional-sized trade leave free margin below this % of equity
+input long   InpMagicDrift    = 26110523;
+input long   InpMagicStkDip   = 26110524;
+
 input group "E) Improvements"
 input bool   InpNasImprove    = false;    // Nasdaq: smart exit + weak-trade trail + weekly +2R stop (OFF until shadow results confirm)
 input bool   InpStopAtTarget  = false;    // challenge: stop all trading once equity reaches the target
@@ -216,6 +243,8 @@ bool g_techOk = true, g_vixHigh = false;
 datetime g_vixChecked = 0;
 int g_btcDay = 0, g_gtomDay = 0;
 string g_techSyms[];
+string g_stkSyms[];
+int g_stkDay = 0;
 int NYSE_HOL[] = {20260101,20260119,20260216,20260403,20260525,20260619,20260703,20260907,20261126,20261225,20270101,20270118,20270215,20270326,20270531,20270618,20270705,20270906,20271125,20271224,20280117,20280221,20280414,20280529,20280619,20280704,20280904,20281123,20281225,20290101,20290115,20290219,20290330,20290528,20290619,20290704,20290903,20291122,20291225,20300101,20300121,20300218,20300419,20300527,20300619,20300704,20300902,20301128,20301225};
 string NAS_WK_GV = "FTMOPLAN_NAS_WEEK", NAS_WR_GV = "FTMOPLAN_NAS_WEEKR";
 
@@ -361,6 +390,18 @@ int OnInit()
       if(k != 5) { g_techOk = false; Print("WARNING: InpTechStocks needs 5 symbols - big-tech regime part switched OFF"); }
       if(g_techOk && !SymbolSelect(InpUS100, true)) g_techOk = false;
      }
+   if(InpTradeDrift || InpTradeStkDip)
+     {
+      string raw[]; int k = StringSplit(InpStockSyms, ',', raw);
+      for(int i = 0; i < k; i++)
+        {
+         StringTrimLeft(raw[i]); StringTrimRight(raw[i]);
+         if(StringLen(raw[i]) == 0) continue;
+         if(!SymbolSelect(raw[i], true)) { PrintFormat("WARNING: stock %s not found - skipped by drift/dips (fix InpStockSyms)", raw[i]); continue; }
+         int n = ArraySize(g_stkSyms); ArrayResize(g_stkSyms, n + 1); g_stkSyms[n] = raw[i];
+        }
+      PrintFormat("Big-tech stocks (drift + dips): %d symbols ready", ArraySize(g_stkSyms));
+     }
    if(InpTradeBtc && !SymbolSelect(InpBTC, true)) { PrintFormat("ERROR: %s not found (set InpBTC or turn InpTradeBtc off)", InpBTC); return INIT_FAILED; }
    if(InpTradeDipGer && !SymbolSelect(InpGER40, true)) { PrintFormat("ERROR: %s not found (set InpGER40 or turn InpTradeDipGer off)", InpGER40); return INIT_FAILED; }
    if(InpTradeJp && !SymbolSelect(InpJP225, true)) { PrintFormat("ERROR: %s not found (set InpJP225 or turn InpTradeJp off)", InpJP225); return INIT_FAILED; }
@@ -486,6 +527,7 @@ void Step()
    if(InpTradeDipGold) GoldDipStep();
    if(InpTradeBtc) BtcDipStep();
    if(InpTradeGoldTom) GoldTomStep();
+   if((InpTradeDrift || InpTradeStkDip) && ArraySize(g_stkSyms) > 0) StocksStep();
   }
 
 //+------------------------------------------------------------------+
@@ -527,7 +569,7 @@ void CloseAll()
       ulong t = PositionGetTicket(i);
       if(t == 0) continue;
       long mg = PositionGetInteger(POSITION_MAGIC);
-      if(!InpGuardAll && mg != InpMagicNews && mg != InpMagicNas && mg != InpMagicGold && mg != InpMagicSom && mg != InpMagicOil && mg != InpMagicPreHol && mg != InpMagicAft && mg != InpMagicJp && mg != InpMagicTech && mg != InpMagicDipGer && mg != InpMagicDipGold && mg != InpMagicBtc && mg != InpMagicGoldTom) continue;
+      if(!InpGuardAll && mg != InpMagicNews && mg != InpMagicNas && mg != InpMagicGold && mg != InpMagicSom && mg != InpMagicOil && mg != InpMagicPreHol && mg != InpMagicAft && mg != InpMagicJp && mg != InpMagicTech && mg != InpMagicDipGer && mg != InpMagicDipGold && mg != InpMagicBtc && mg != InpMagicGoldTom && mg != InpMagicDrift && mg != InpMagicStkDip) continue;
       trade.PositionClose(t);
      }
    ArrayResize(g_pos, 0);
@@ -1461,7 +1503,20 @@ double LotsForNotional(string sym, double frac)
    double tv = SymbolInfoDouble(sym, SYMBOL_TRADE_TICK_VALUE), ts = SymbolInfoDouble(sym, SYMBOL_TRADE_TICK_SIZE);
    if(px <= 0 || tv <= 0 || ts <= 0) return 0;
    double perLot = px / ts * tv;                         // account-currency value of 1 lot
-   return NormLots(sym, AccountInfoDouble(ACCOUNT_EQUITY) * frac / perLot);
+   return MarginFit(sym, NormLots(sym, AccountInfoDouble(ACCOUNT_EQUITY) * frac / perLot));
+  }
+// v1.22: shrink (or skip) a trade so free margin stays above InpMinFreeMarginPct % of equity
+double MarginFit(string sym, double lots)
+  {
+   if(lots <= 0) return 0;
+   double eq = AccountInfoDouble(ACCOUNT_EQUITY), free = AccountInfoDouble(ACCOUNT_MARGIN_FREE);
+   double px = SymbolInfoDouble(sym, SYMBOL_ASK), m = 0;
+   if(px <= 0 || !OrderCalcMargin(ORDER_TYPE_BUY, sym, lots, px, m) || m <= 0) return lots;   // cannot check: leave as is
+   double room = free - eq * InpMinFreeMarginPct / 100.0;
+   if(m <= room) return lots;
+   double fit = room > 0 ? NormLots(sym, lots * room / m) : 0;
+   PrintFormat("MARGIN: %s %.2f lots needs %.0f margin, room %.0f -> %s", sym, lots, m, room, fit > 0 ? StringFormat("cut to %.2f lots", fit) : "SKIPPED");
+   return fit;
   }
 void CloseMagic(long magic, string why)
   {
@@ -1506,7 +1561,6 @@ void OilStep()
   }
 //  H) S&P pre-holiday (v1.16)
 bool IsNyseHoliday(int key) { for(int i = 0; i < ArraySize(NYSE_HOL); i++) if(NYSE_HOL[i] == key) return true; return false; }
-int DateKey(datetime t) { MqlDateTime s; TimeToStruct(t, s); return s.year * 10000 + s.mon * 100 + s.day; }
 bool IsTradingDayNY(datetime nyDay) { MqlDateTime s; TimeToStruct(nyDay, s); return s.day_of_week >= 1 && s.day_of_week <= 5 && !IsNyseHoliday(DateKey(nyDay)); }
 datetime NextTradingDayNY(datetime nyDay) { datetime t = nyDay + 86400; for(int i = 0; i < 10 && !IsTradingDayNY(t); i++) t += 86400; return t; }
 // a "last session before a holiday": the next trading day is more than one weekday-step away because a holiday sits between
@@ -1858,13 +1912,132 @@ void GoldTomStep()
   }
 
 //+------------------------------------------------------------------+
+//  O) Big-tech stocks: earnings drift + dips (v1.22) - acts once per NY trading day, 15:50-15:58 NY
+double PosNotional(ulong t)
+  {
+   if(!PositionSelectByTicket(t)) return 0;
+   string sym = PositionGetString(POSITION_SYMBOL);
+   double px = PositionGetDouble(POSITION_PRICE_CURRENT);
+   double tv = SymbolInfoDouble(sym, SYMBOL_TRADE_TICK_VALUE), ts = SymbolInfoDouble(sym, SYMBOL_TRADE_TICK_SIZE);
+   if(px <= 0 || tv <= 0 || ts <= 0) return 0;
+   return PositionGetDouble(POSITION_VOLUME) * px / ts * tv;
+  }
+double StockExposure()
+  {
+   double x = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong t = PositionGetTicket(i);
+      if(t == 0) continue;
+      long mg = PositionGetInteger(POSITION_MAGIC);
+      if(mg == InpMagicDrift || mg == InpMagicStkDip) x += PosNotional(t);
+     }
+   return x;
+  }
+int CountMagic(long magic)
+  {
+   int n = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     { ulong t = PositionGetTicket(i); if(t != 0 && PositionGetInteger(POSITION_MAGIC) == magic) n++; }
+   return n;
+  }
+bool HasMagicSym(long magic, string sym)
+  {
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     { ulong t = PositionGetTicket(i); if(t != 0 && PositionGetInteger(POSITION_MAGIC) == magic && PositionGetString(POSITION_SYMBOL) == sym) return true; }
+   return false;
+  }
+// open a stock trade within the exposure cap; dir +1 buy / -1 sell
+bool StockOpen(string sym, int dir, double mult, long magic, string tag, string info)
+  {
+   double eq = AccountInfoDouble(ACCOUNT_EQUITY);
+   double room = eq * InpStockCapPct / 100.0 - StockExposure();
+   double want = eq * mult * SizeMult();
+   if(room < want * 0.5) { PrintFormat("%s %s skipped: stock exposure cap (room %.0f)", tag, sym, room); return false; }
+   double lots = LotsForNotional(sym, MathMin(want, room) / eq);
+   if(lots <= 0) { PrintFormat("%s %s skipped: size too small or no margin", tag, sym); return false; }
+   trade.SetExpertMagicNumber(magic);
+   bool ok = dir > 0 ? trade.Buy(lots, sym, 0, 0, 0, tag) : trade.Sell(lots, sym, 0, 0, 0, tag);
+   if(ok)
+     {
+      LogLine(StringFormat("open,%s,%s,%d,%.2f,,%.2f,,%s", tag, sym, dir, lots, trade.ResultPrice(), info));
+      Notify(StringFormat("%s %s %s %.2f lots (%s)", tag, dir > 0 ? "BUY" : "SELL", sym, lots, info));
+     }
+   else PrintFormat("%s order failed on %s: %d", tag, sym, trade.ResultRetcode());
+   return ok;
+  }
+void StocksStep()
+  {
+   datetime ny = UTCToNY(ServerToUTC(TimeCurrent()));
+   datetime nyDay = ny - (ny % 86400);
+   int mins = (int)((ny % 86400) / 60);
+   if(!IsTradingDayNY(nyDay) || mins < 15 * 60 + 50 || mins > 15 * 60 + 58) return;
+   int key = DateKey(nyDay);
+   if(key == g_stkDay) return;
+   g_stkDay = key;
+   // 1) exits
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong t = PositionGetTicket(i);
+      if(t == 0) continue;
+      long mg = PositionGetInteger(POSITION_MAGIC);
+      if(mg != InpMagicDrift && mg != InpMagicStkDip) continue;
+      string sym = PositionGetString(POSITION_SYMBOL);
+      int held = iBarShift(sym, PERIOD_D1, (datetime)PositionGetInteger(POSITION_TIME), false);   // sessions since entry day
+      if(mg == InpMagicDrift)
+        {
+         if(held >= InpDriftHold) { trade.PositionClose(t); Notify(StringFormat("DRIFT %s closed after %d sessions", sym, held)); }
+         continue;
+        }
+      double c[]; ArraySetAsSeries(c, true);
+      if(CopyClose(sym, PERIOD_D1, 0, 5, c) < 5) continue;
+      double last = SymbolInfoDouble(sym, SYMBOL_BID); if(last > 0) c[0] = last;
+      double sma5 = (c[0] + c[1] + c[2] + c[3] + c[4]) / 5.0;
+      if(c[0] > sma5 || held >= 10) { trade.PositionClose(t); Notify(StringFormat("STOCK DIP %s closed (%d sessions)", sym, held)); }
+     }
+   // 2) entries
+   for(int s = 0; s < ArraySize(g_stkSyms); s++)
+     {
+      string sym = g_stkSyms[s];
+      MqlRates r[]; ArraySetAsSeries(r, false);
+      int need = MathMax(InpStkDipSma, 21) + 2;
+      int n = CopyRates(sym, PERIOD_D1, 0, need, r);
+      if(n < 23) { PrintFormat("STOCKS: not enough daily history for %s yet", sym); continue; }
+      int L = n - 1;                                      // today's (unfinished) bar
+      double last = SymbolInfoDouble(sym, SYMBOL_BID);
+      if(last <= 0) last = r[L].close;
+      double prev = r[L - 1].close;
+      if(prev <= 0) continue;
+      if(InpTradeDrift && CountMagic(InpMagicDrift) < InpDriftMax && !HasMagicSym(InpMagicDrift, sym))
+        {
+         double gap = (r[L].open / prev - 1) * 100.0, move = (last / prev - 1) * 100.0;
+         double av = 0; for(int i = L - 20; i < L; i++) av += (double)r[i].tick_volume; av /= 20.0;
+         if(MathAbs(gap) > InpDriftGap && av > 0 && (double)r[L].tick_volume > InpDriftVolMult * av && move != 0)
+            StockOpen(sym, move > 0 ? 1 : -1, InpDriftMult, InpMagicDrift, "DRIFT",
+                      StringFormat("gap %.1f%%, day %.1f%%, vol x%.1f", gap, move, (double)r[L].tick_volume / av));
+        }
+      if(InpTradeStkDip && CountMagic(InpMagicStkDip) < InpStkDipMax && !HasMagicSym(InpMagicStkDip, sym))
+        {
+         if(n < InpStkDipSma + 2) { PrintFormat("STOCK DIP: %s needs %d daily bars (has %d)", sym, InpStkDipSma + 1, n); continue; }
+         double cl[]; ArrayResize(cl, n);
+         for(int i = 0; i < n; i++) cl[i] = r[i].close;
+         cl[L] = last;
+         double sma = 0; for(int i = L - InpStkDipSma + 1; i <= L; i++) sma += cl[i]; sma /= InpStkDipSma;
+         double rsi = WilderRsi(cl, 2, L);
+         if(cl[L] > sma && rsi < InpStkDipRsi)
+            StockOpen(sym, 1, InpStkDipMult, InpMagicStkDip, "STKDIP", StringFormat("RSI2 %.1f, above %d-day avg", rsi, InpStkDipSma));
+        }
+     }
+  }
+
+//+------------------------------------------------------------------+
 //  log every closing deal of this EA's strategies
 void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest &req, const MqlTradeResult &res)
   {
    if(trans.type != TRADE_TRANSACTION_DEAL_ADD) return;
    if(!HistoryDealSelect(trans.deal)) return;
    long mg = HistoryDealGetInteger(trans.deal, DEAL_MAGIC);
-   if(mg != InpMagicNews && mg != InpMagicNas && mg != InpMagicGold && mg != InpMagicSom && mg != InpMagicOil && mg != InpMagicPreHol && mg != InpMagicAft && mg != InpMagicJp && mg != InpMagicTech && mg != InpMagicDipGer && mg != InpMagicDipGold && mg != InpMagicBtc && mg != InpMagicGoldTom) return;
+   if(mg != InpMagicNews && mg != InpMagicNas && mg != InpMagicGold && mg != InpMagicSom && mg != InpMagicOil && mg != InpMagicPreHol && mg != InpMagicAft && mg != InpMagicJp && mg != InpMagicTech && mg != InpMagicDipGer && mg != InpMagicDipGold && mg != InpMagicBtc && mg != InpMagicGoldTom && mg != InpMagicDrift && mg != InpMagicStkDip) return;
    if(HistoryDealGetInteger(trans.deal, DEAL_ENTRY) != DEAL_ENTRY_OUT) return;
    if(mg == InpMagicGold && HistoryDealGetInteger(trans.deal, DEAL_REASON) == DEAL_REASON_SL)
      {
@@ -1875,7 +2048,7 @@ void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest 
    double pnl = HistoryDealGetDouble(trans.deal, DEAL_PROFIT) + HistoryDealGetDouble(trans.deal, DEAL_SWAP) +
                 HistoryDealGetDouble(trans.deal, DEAL_COMMISSION);
    int digits = (int)SymbolInfoInteger(sym, SYMBOL_DIGITS);
-   LogLine(StringFormat("close,%s,%s,,%.2f,,%s,,pnl %.2f", mg == InpMagicNas ? "NASDAQ" : (mg == InpMagicGold ? "GOLD" : (mg == InpMagicSom ? "SOM" : (mg == InpMagicOil ? "OIL" : (mg == InpMagicPreHol ? "PREHOL" : (mg == InpMagicAft ? "NASAFT" : (mg == InpMagicJp ? "JPDIP" : (mg == InpMagicTech ? "TECH" : (mg == InpMagicDipGer ? "GERDIP" : (mg == InpMagicDipGold ? "XAUDIP" : (mg == InpMagicBtc ? "BTCDIP" : (mg == InpMagicGoldTom ? "XAUTOM" : "NEWS"))))))))))), sym,
+   LogLine(StringFormat("close,%s,%s,,%.2f,,%s,,pnl %.2f", mg == InpMagicNas ? "NASDAQ" : (mg == InpMagicGold ? "GOLD" : (mg == InpMagicSom ? "SOM" : (mg == InpMagicOil ? "OIL" : (mg == InpMagicPreHol ? "PREHOL" : (mg == InpMagicAft ? "NASAFT" : (mg == InpMagicJp ? "JPDIP" : (mg == InpMagicTech ? "TECH" : (mg == InpMagicDipGer ? "GERDIP" : (mg == InpMagicDipGold ? "XAUDIP" : (mg == InpMagicBtc ? "BTCDIP" : (mg == InpMagicGoldTom ? "XAUTOM" : (mg == InpMagicDrift ? "DRIFT" : (mg == InpMagicStkDip ? "STKDIP" : "NEWS"))))))))))))), sym,
                         HistoryDealGetDouble(trans.deal, DEAL_VOLUME),
                         DoubleToString(HistoryDealGetDouble(trans.deal, DEAL_PRICE), digits), pnl));
    if((InpShadow || InpNasImprove) && mg == InpMagicNas) ShadowClose(pnl, HistoryDealGetDouble(trans.deal, DEAL_PRICE));
